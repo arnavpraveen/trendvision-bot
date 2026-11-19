@@ -1037,6 +1037,7 @@ def check_time_exits():
             if p.get('direction') == 'SHORT'
                and not p.get('time_exit_fired')
                and not p.get('stop_triggered')   # don't double-fire if SL also fired
+               and not p.get('eod_sell_order_id')  # EOD cover already sent (else we end up long)
                and p.get('entry_time') is not None
                and _hold_seconds(p['entry_time'], now) / 60 >= SHORT_TIME_EXIT_MIN
         ]
@@ -2212,4 +2213,3 @@ if __name__ == "__main__":
     threading.Thread(target=connect_ibkr_thread, daemon=True).start()
     while True:          # main thread stays free for the SIGTERM/SIGINT handlers
         time.sleep(3600)
-        graceful_shutdown()
