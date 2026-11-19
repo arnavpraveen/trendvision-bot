@@ -43,6 +43,14 @@ open(f, "w").write("timestamp,ticker,action,shares,price,total_value\n"
                    "2026-11-04 10:01:05,ABC,BUY,40,2.3,92\n"
                    "2026-11-04 10:05:00,XYZ,BUY,5,1.0,5\n")
 assert bot.traded_today("2026-11-04", f) == {"ABC"}
+# A stock IBKR wouldn't let us short today isn't retried; price-cap no-fills and other days are.
+g = os.path.join(os.path.dirname(f), "failed_trades.csv")
+assert bot.restricted_today("2026-11-04", g) == set()
+open(g, "w").write("timestamp,ticker,failure_reason,details\n"
+                   "2026-11-03 10:00:00,OLD,TRADE_RESTRICTED,x\n"
+                   "2026-11-04 09:40:00,ANPA,TRADE_RESTRICTED,\"Compliance restriction, shortable nan\"\n"
+                   "2026-11-04 09:41:00,AZI,PRICE_CAP_NO_FILL,x\n")
+assert bot.restricted_today("2026-11-04", g) == {"ANPA"}
 print("scanner ok")
 
 # Alpaca fetch groups alerts by US/Eastern date: 00:30 UTC belongs to the previous ET day.

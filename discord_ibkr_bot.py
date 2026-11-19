@@ -1224,7 +1224,8 @@ def check_eod_close():
 
                 if eod_trade and eod_trade.orderStatus.status == 'Filled':
                     exit_price = eod_trade.orderStatus.avgFillPrice
-                    _log_position_close(ticker, pos, exit_price, sell_qty)
+                    # Order's own fill count: the portfolio snapshot can lag a partial fill
+                    _log_position_close(ticker, pos, exit_price, int(eod_trade.orderStatus.filled))
                     filled_now += 1
                     with positions_lock:
                         active_positions.pop(ticker, None)
@@ -1895,6 +1896,13 @@ def traded_today(day, path=TRADE_LOG_FILE):
     df = pd.read_csv(path, dtype=str)
     return set(df.loc[df['timestamp'].str.startswith(day) & (df['action'] == 'SELL'), 'ticker'])
 
+def restricted_today(day, path=FAILED_TRADES_FILE):
+    """Tickers IBKR refused to let us short on `day` (error 201); retrying them only spams rejections."""
+    if not os.path.exists(path):
+        return set()
+    df = pd.read_csv(path, dtype=str)
+    return set(df.loc[df['timestamp'].str.startswith(day) & (df['failure_reason'] == 'TRADE_RESTRICTED'), 'ticker'])
+
 def log_signal(ticker, rank, prev_close, trigger, outcome):
     _append_csv(SIGNAL_LOG_FILE, {
         'timestamp': get_et().strftime('%Y-%m-%d %H:%M:%S'), 'ticker': ticker, 'rank': rank,
@@ -1929,12 +1937,14 @@ def poll_scanner():
         return
 
     done = traded_today(day)
+    restricted = restricted_today(day)
     todo = []
     for sym in new:
         with positions_lock:
             queued = sym in pending_tickers or sym in active_positions
-        if sym in done or queued:
-            log_signal(sym, listed[sym], None, None, 'ALREADY_TRADED_TODAY' if sym in done else 'ALREADY_QUEUED')
+        if sym in done or sym in restricted or queued:
+            log_signal(sym, listed[sym], None, None,
+                       'ALREADY_TRADED_TODAY' if sym in done else 'RESTRICTED_TODAY' if sym in restricted else 'ALREADY_QUEUED')
         else:
             todo.append(sym)
     if not todo:
