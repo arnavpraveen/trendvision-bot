@@ -96,3 +96,12 @@ finally:
     _time.sleep = _real_sleep
 assert bot.reconnect_event.is_set()
 print("reconnect retry ok")
+
+# IBKR's empty-reason 202 just confirms our own cancel; only a stated reason is a price cap. 404 = locating borrow.
+bot._order_rejections.clear(); bot._locate_held.clear()
+bot._on_ib_error(1, 202, "Order Canceled - reason:", None)
+bot._on_ib_error(2, 202, "Order Canceled - reason:We cannot accept an order at a limit price at or more aggressive than 1.2.", None)
+bot._on_ib_error(3, 201, "Order rejected - reason:The contract is not available for short sale.", None)
+bot._on_ib_error(4, 404, "Order held while securities are located.", None)
+assert set(bot._order_rejections) == {2, 3} and bot._locate_held == {4}
+print("order errors ok")

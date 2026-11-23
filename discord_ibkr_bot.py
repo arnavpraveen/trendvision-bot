@@ -114,7 +114,8 @@ QUOTE_WAIT_SEC        = 1.0    # max seconds to wait for streaming bid after req
 QUOTE_POLL_INTERVAL   = 0.1    # seconds between polls while waiting for quote
 BID_LIMIT_MULTIPLIER  = 0.99   # SHORT: DAY limit = current bid × this (1% below bid)
 ASK_LIMIT_MULTIPLIER  = 1.01   # LONG:  DAY limit = current ask × this (1% above ask)
-SELL_LIMIT_TIMEOUT_SEC = 12    # seconds to wait for DAY limit sell (short) to fill
+SELL_LIMIT_TIMEOUT_SEC = 30    # seconds to wait for DAY limit sell (short) to fill (12s cut off fills, Nov 2026)
+LOCATE_TIMEOUT_SEC    = 90     # ...or this long once IBKR says it's locating borrow (Warning 404)
 BUY_LIMIT_TIMEOUT_SEC = 12     # seconds to wait for DAY limit buy to fill before cancelling
 
 # Bracket order exit
@@ -267,11 +268,16 @@ logging.getLogger('ib_insync.wrapper').addFilter(
 #   202 = price cap (limit too aggressive for paper sim)
 #   201 = trade restricted (closing-only, compliance, no permission)
 _order_rejections = {}  # orderId → {'code': int, 'message': str}
+_locate_held = set()    # orderIds IBKR is still locating borrow for (Warning 404)
 
 def _on_ib_error(reqId, errorCode, errorString, contract):
-    """Capture Error 201 and Warning 202 for order rejection handling."""
-    if errorCode in (201, 202):
+    """Capture Error 201, Warning 202 and Warning 404 for order handling."""
+    # A 202 with an empty reason is just IBKR confirming our own timeout cancel
+    # (~99% of them, Nov 18-20 2026); only a stated reason is a real price cap.
+    if errorCode == 201 or (errorCode == 202 and errorString.split('reason:', 1)[-1].strip()):
         _order_rejections[reqId] = {'code': errorCode, 'message': errorString}
+    elif errorCode == 404:
+        _locate_held.add(reqId)
 
 ib = IB()
 ib.errorEvent += _on_ib_error  # capture Warning 202 (price cap) for retry logic
@@ -1469,9 +1475,17 @@ def place_order(ticker, alert_price, alert_time, tags='', alert_reason='',
 
             logger.info(f"   Submitted (ID: {order_id}) – waiting up to {timeout_sec}s for fill...")
 
-            deadline = time.monotonic() + timeout_sec
+            start_mono = time.monotonic()
+            deadline = start_mono + timeout_sec
+            locate_logged = False
             while not buy_trade.isDone() and time.monotonic() < deadline:
                 ib.sleep(0.3)
+                if order_id in _order_rejections:
+                    break  # 201/202 rejected it; don't sit out the timeout
+                if is_short and order_id in _locate_held and not locate_logged:
+                    locate_logged = True
+                    deadline = start_mono + LOCATE_TIMEOUT_SEC
+                    logger.info(f"   🔎 Locating borrow – waiting up to {LOCATE_TIMEOUT_SEC}s")
 
                 if reconnect_event.is_set() or not ib.isConnected():
                     logger.error(f"   ❌ Connection lost while waiting for {ticker} buy – aborting")
@@ -1484,7 +1498,7 @@ def place_order(ticker, alert_price, alert_time, tags='', alert_reason='',
 
             # Cancel if not filled after timeout
             if not buy_trade.isDone():
-                logger.info(f"   ⏱️  DAY limit not filled within {timeout_sec}s – cancelling")
+                logger.info(f"   ⏱️  DAY limit not filled within {int(time.monotonic() - start_mono)}s – cancelling")
                 try:
                     ib.cancelOrder(buy_trade.order)
                     cancel_deadline = time.monotonic() + 5
@@ -1496,6 +1510,8 @@ def place_order(ticker, alert_price, alert_time, tags='', alert_reason='',
             # DAY limit outcome: fully filled, partially filled, or cancelled (no fill).
             # Re-read after cancel block in case a fill arrived during the cancel wait.
             fill_qty = int(buy_trade.orderStatus.filled)
+            locate_held = order_id in _locate_held
+            _locate_held.discard(order_id)
 
             if fill_qty == 0:
                 # Drain pending events so error handler fires before we check
@@ -1544,7 +1560,7 @@ def place_order(ticker, alert_price, alert_time, tags='', alert_reason='',
                     status = buy_trade.orderStatus.status
                     direction = "below" if is_short else "above"
                     logger.info(f"   ⏭️  No fill – price {direction} DAY limit {fmt(limit_price)} (status: {status})")
-                    log_failed_trade(ticker, 'DAY_LIMIT_NO_FILL',
+                    log_failed_trade(ticker, 'LOCATE_NO_FILL' if locate_held else 'DAY_LIMIT_NO_FILL',
                                      f'Price {direction} limit {limit_price}, shortable {shortable_shares}', order_id,
                                      snap_bid=snap_bid, snap_ask=snap_ask, snap_last=snap_last)
                     with stats_lock:
