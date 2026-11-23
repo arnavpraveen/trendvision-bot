@@ -1338,7 +1338,9 @@ def place_order(ticker, alert_price, alert_time, tags='', alert_reason='',
                 sec_filing='', news='', recent_ipo='', recent_rs='', zero_borrow='',
                 pct_change='', mcap='', float_shares='', min_vol='', rel_vol='', mon_vol=''):
     """Execute a DAY limit order. SHORT: sell at bid, cover at EOD.
-    LONG: buy at ask, exit via brackets + EOD. IBKR thread only."""
+    LONG: buy at ask, exit via brackets + EOD. IBKR thread only.
+    A generator: it yields while the order works so other orders and exits keep
+    running; the main loop steps it once per pass (step_orders) until it returns."""
     is_short = (TRADE_DIRECTION == 'SHORT')
     if not ibkr_connected:
         log_failed_trade(ticker, 'NO_CONNECTION', 'Gateway not connected')
@@ -1478,8 +1480,8 @@ def place_order(ticker, alert_price, alert_time, tags='', alert_reason='',
             start_mono = time.monotonic()
             deadline = start_mono + timeout_sec
             locate_logged = False
-            while not buy_trade.isDone() and time.monotonic() < deadline:
-                ib.sleep(0.3)
+            while not buy_trade.isDone() and time.monotonic() < deadline and not is_past_eod_cutoff():
+                yield  # main loop runs everything else, then steps us again (~1s)
                 if order_id in _order_rejections:
                     break  # 201/202 rejected it; don't sit out the timeout
                 if is_short and order_id in _locate_held and not locate_logged:
@@ -1503,7 +1505,7 @@ def place_order(ticker, alert_price, alert_time, tags='', alert_reason='',
                     ib.cancelOrder(buy_trade.order)
                     cancel_deadline = time.monotonic() + 5
                     while not buy_trade.isDone() and time.monotonic() < cancel_deadline:
-                        ib.sleep(0.3)
+                        yield
                 except Exception as ce:
                     logger.warning(f"   ⚠️  Cancel request failed: {ce}")
 
@@ -1996,6 +1998,18 @@ def poll_scanner():
             stats['alerts_received'] += 1
             stats['alerts_skipped'] += outcome != 'QUEUED'
 
+def step_orders(working):
+    """Advance each working place_order generator one step; drop finished ones."""
+    # ponytail: no cap on concurrent orders; each holds a market data line (100 max) – cap if bursts get near that
+    for g in list(working):
+        try:
+            next(g)
+        except StopIteration:
+            working.remove(g)
+        except Exception as e:  # place_order catches its own errors; this is a last resort
+            working.remove(g)
+            logger.error(f"❌ Working order crashed: {e!r}")
+
 # ============ IBKR THREAD ============
 def connect_ibkr_thread():
     """Owns the ib_insync event loop. All IB API calls happen here."""
@@ -2018,6 +2032,7 @@ def connect_ibkr_thread():
     # are accurate from the very first loop iteration
     _refresh_server_time()
     _loop_counter = [0]
+    working = []  # place_order generators with an entry order still working
 
     while True:
         try:
@@ -2054,10 +2069,11 @@ def connect_ibkr_thread():
             # dominates.  See May 9 backtest analysis.
             check_time_exits()
 
-            # ── EOD close runs FIRST ─────────────────────────────────────────
-            # This must happen before order processing so that a blocked
-            # place_order call can never prevent EOD close from firing.
-            check_eod_close()
+            # ── EOD close ────────────────────────────────────────────────────
+            # Waits for working entries: past the cutoff they cancel within ~5s,
+            # and EOD close's one pass must see any position they filled.
+            if not working:
+                check_eod_close()
 
             # ── New scanner listings → order queue (throttled internally) ─────
             poll_scanner()
@@ -2101,7 +2117,7 @@ def connect_ibkr_thread():
 
                 if should_process:
                     if ib.isConnected():
-                        place_order(
+                        working.append(place_order(
                             order_data['ticker'],    order_data['price'],
                             order_data['timestamp'], order_data.get('tags', ''),
                             order_data.get('alert_reason', ''),
@@ -2116,7 +2132,7 @@ def connect_ibkr_thread():
                             order_data.get('min_vol', ''),
                             order_data.get('rel_vol', ''),
                             order_data.get('mon_vol', ''),
-                        )
+                        ))
                     else:
                         # Drop orders queued during an outage longer than 60 s
                         outage = (
@@ -2135,6 +2151,8 @@ def connect_ibkr_thread():
                         else:
                             order_queue.put(order_data)
                             time.sleep(2)  # use time.sleep, not ib.sleep — ib may be dead
+
+            step_orders(working)
 
             ib.sleep(1)
 

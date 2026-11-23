@@ -105,3 +105,17 @@ bot._on_ib_error(3, 201, "Order rejected - reason:The contract is not available 
 bot._on_ib_error(4, 404, "Order held while securities are located.", None)
 assert set(bot._order_rejections) == {2, 3} and bot._locate_held == {4}
 print("order errors ok")
+
+# place_order yields while its order works; step_orders advances each one per loop pass.
+import inspect
+assert inspect.isgeneratorfunction(bot.place_order)
+def _fake(n, log):
+    for i in range(n):
+        log.append(n); yield
+def _boom():
+    yield; raise ValueError
+steps = []; working = [_fake(1, steps), _fake(3, steps), _boom()]
+for _ in range(4):
+    bot.step_orders(working)
+assert steps == [1, 3, 3, 3] and working == []
+print("parallel orders ok")
