@@ -2045,6 +2045,9 @@ def connect_ibkr_thread():
 
             # Reconnect if monitor_connection raised the flag
             if reconnect_event.is_set():
+                # Let working orders see the dead connection and abort first: after
+                # reconnect their Trade objects never update again.
+                step_orders(working)
                 reconnect_event.clear()
                 logger.warning("🔄 Reconnecting...")
                 if connect_with_retry(max_retries=5):
