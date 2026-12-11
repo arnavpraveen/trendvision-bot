@@ -25,6 +25,10 @@ print("sec ok")
 
 # Scanner signals: short at the bid, but never below +25% x 0.97 of yesterday's close.
 import discord_ibkr_bot as bot
+import logging as _lg  # keep test output out of the live logs/bot.log
+for _l in (_lg.getLogger(), bot.logger):
+    for _h in list(_l.handlers):
+        if isinstance(_h, _lg.FileHandler): _l.removeHandler(_h)
 assert bot.trigger_price(2.00) == 2.50
 assert bot.round_tick(bot.trigger_price(2.00) * (1 - bot.IOC_LIMIT_PCT / 100), up=False) == 2.42  # place_order's no-quote limit
 assert bot.round_tick(bot.trigger_price(0.40) * (1 - bot.IOC_LIMIT_PCT / 100), up=False) == 0.485
