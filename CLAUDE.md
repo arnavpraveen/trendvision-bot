@@ -1,6 +1,6 @@
 # trendvision-bot
 
-IBKR **paper** short-selling bot (account DUP840887). The IBKR scanner flags US stocks up ≥25% from the previous close; the bot shorts each once per day with a DAY limit, covers with a 30-min time exit, and market-covers 15 min before the close (15:45 ET, 12:45 on half days). Everything is in `discord_ibkr_bot.py`.
+IBKR **paper** short-selling bot (account DUP840887). The IBKR scanner flags US stocks up ≥`MIN_PCT_CHANGE`% from the previous close; the bot shorts each once per day with a DAY limit (entries 04:00–`ENTRY_END_ET`), and market-covers 15 min before the close (15:45 ET, 12:45 on half days); `SHORT_TIME_EXIT_MIN` adds an earlier time exit when set. Current values and why: `EXPERIMENTS.md`. Everything is in `discord_ibkr_bot.py`.
 
 ## Where things run
 - Runs on the always-on host `arnavs-macbook-pro` in `~/srv/tradingbot` (git clone of this repo), launchd job `com.srv.tradingbot.bot` (KeepAlive). IB Gateway via IBC (`com.srv.tradingbot.ibgateway`) + `com.srv.tradingbot.gatewaywatchdog`, port 4002, bot clientId 1. Use another clientId (e.g. 97) for read-only scripts.

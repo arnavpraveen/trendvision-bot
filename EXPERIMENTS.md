@@ -8,7 +8,15 @@ Rules for changes: at most one strategy change per day; every change has a test 
 - Live, Nov 23 – Dec 10 2026: 714 round trips, 32% winners, −$2,006.37 total, −$2.81 per trade (≈ $100 notional each).
 - Known data gaps in this period: partly filled time exits and next-morning reconcile covers were not logged, so some rows under-count covered shares.
 
-## 2026-12-11 — bug fixes, no strategy change (commit: see `git log`)
+## 2026-12-11 — Experiment 1: premarket +50% gappers, held to the EOD cover
+- **Hypothesis:** the live loss is mostly fees (~$1.90 of the −$2.81/trade) on 30-min holds that don't move enough, plus regular-hours entries (−$3.28/trade, 90% of the loss). Large premarket gappers fade over the day.
+- **Change (one experiment, three settings — each alone failed a holdout, only the combination held):** `MIN_PCT_CHANGE` 25 → 50 (scanner filter and trigger), new `ENTRY_END_ET = 09:30` (no new shorts after), `SHORT_TIME_EXIT_MIN` 30 → None (hold to the 15:45 cover). Adopted orphan shorts still get an immediate time exit.
+- **Backtest** (`research/backtest_report.txt`, $1/order fees, calibrated slippage; the model is ~$0.70/trade optimistic vs live): train Feb–Jul +$9.82/trade (n=1277), test Jul 31–Oct 15 **+$9.34/trade** (n=530, 78% win, max DD $651, 4/4 months +) vs baseline −$0.54; live-era shortable ticker-days +$8.74 (n=76). Every month Feb–Dec positive; neighbours (+35/+75%, 08:00 cutoff, 120-min hold) stay positive; a 30-min hold kills it.
+- **Risks:** ~4 trades/day, so it takes weeks to judge; no stop, fat right tail (worst backtest trade −$690 on $100); paper borrow is looser than real; more positions ride to the 15:45 market cover, so watch `EOD sell Cancelled` carry-overs.
+- **Judge it on:** live $/trade net of fees vs the baseline −$2.81 and vs the backtest's expected ~+$8 (after the −$0.70 calibration gap). Inconclusive before ~40 trades; revert if it's below −$2/trade after 60+ trades, or if a single carry-over/tail event exposes a bug.
+- **Result:** _pending_
+
+## 2026-12-11 — bug fixes, no strategy change (commit c201798)
 - Exits: a time exit that ends partly filled now logs its fill and re-arms; an unfilled time exit is cancelled and re-placed after 60 s with a wider buffer (2%, 4%, 6%…).
 - EOD: never covers more than is still short (was able to double-cover and leave the account long).
 - Orphan shorts (fill lost on reconnect, late entry fill, EOD cover cancelled at the close, restart) are adopted after two sightings and covered by the logged time exit, premarket included, instead of an unlogged market order at 09:30.

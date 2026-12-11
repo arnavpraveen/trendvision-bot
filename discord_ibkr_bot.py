@@ -45,8 +45,9 @@
 """
 IBKR Scanner Short Bot (file name kept from the Discord era)
 =========================================================
-Shorts stocks the moment they appear on IBKR's +25% top-gainers scan,
-covers 30 minutes later.  (Older notes below mention Discord alerts.)
+Shorts stocks the moment they appear on IBKR's +MIN_PCT_CHANGE% gainers scan
+(04:00–09:30 ET), covers at the EOD cutoff.  See EXPERIMENTS.md for the current
+rules and why.  (Older notes below mention Discord alerts and a 30-min exit.)
 
 Design principles:
   - Alerts accepted 4:00–15:45 ET (pre-market + RTH, EOD cutoff)
@@ -106,8 +107,10 @@ TRADE_AMOUNT          = 100    # dollars per trade (shares = floor(TRADE_AMOUNT 
 IOC_LIMIT_PCT         = 3.0    # max % below alert price for limit sell (fallback when no quote)
 MIN_PRICE             = 0.01   # alerts below this price are ignored
 MAX_PRICE             = 500.0  # alerts above this price are ignored
-MIN_PCT_CHANGE        = 25.0   # only trade alerts already up this much (None = trade all).
-                               # Event study Feb-Oct: only 25%+ movers beat the spread (median +4.3% bid/ask, 30 min).
+MIN_PCT_CHANGE        = 50.0   # only trade alerts already up this much (None = trade all).
+                               # Dec 11 2026: 50% (was 25%) – together with ENTRY_END_ET and hold-to-EOD,
+                               # +$9.34/trade out of sample vs −$0.54 (research/backtest_report.txt, EXPERIMENTS.md).
+ENTRY_END_ET          = dtime(9, 30)  # no new shorts from this ET time on (premarket gappers only)
 
 # Real-time quote settings
 QUOTE_WAIT_SEC        = 1.0    # max seconds to wait for streaming bid after reqMktData
@@ -149,7 +152,7 @@ SHORT_STOP_WINDOW_MIN = None   # disabled along with the stop itself
 # BUY LIMIT cover regardless of price.  None disables.  Backtest indicated
 # 30 min was the sweet spot — captures most of the strategy edge before
 # late-day squeeze risk dominates.
-SHORT_TIME_EXIT_MIN = 30.0
+SHORT_TIME_EXIT_MIN = None   # Dec 11 2026: hold to the EOD cover (30-min exit lost after fees)
 
 # Buffer on the time-exit BUY LIMIT cover (market × (1 + buffer/100)).
 # Wider than the stop buffer because price has had time to drift, so we
@@ -541,6 +544,7 @@ def save_positions_state():
                 'mon_vol'      : pos.get('mon_vol', ''),
                 'tp_order_id'  : pos.get('tp_order_id'),
                 'sl_order_id'  : pos.get('sl_order_id'),
+                'exit_after_min': pos.get('exit_after_min'),
                 'stop_price'   : pos.get('stop_price'),
                 'stop_triggered': pos.get('stop_triggered', False),
                 'stop_window_expired': pos.get('stop_window_expired', False),
@@ -617,10 +621,13 @@ def load_positions_state():
                             'time_exit_fired' : pos_data.get('time_exit_fired', False),
                             'direction'       : TRADE_DIRECTION,
                         }
+                        if pos_data.get('exit_after_min') is not None:   # adopted orphans: 0
+                            active_positions[ticker]['exit_after_min'] = pos_data['exit_after_min']
                         if datetime.fromisoformat(pos_data['entry_time']).date() < get_et().date():
                             # Yesterday's exit orders are dead (DAY tif): re-arm the time exit
                             active_positions[ticker].update(sl_order_id=None, eod_sell_order_id=None,
-                                                            time_exit_fired=False, stop_triggered=False)
+                                                            time_exit_fired=False, stop_triggered=False,
+                                                            exit_after_min=0)  # cover it now
                         logger.info(f"  ✅ {ticker}: {pos_data['shares']} shares @ {fmt(pos_data['entry_price'])}")
                     else:
                         logger.warning(f"  ⚠️  {ticker}: not found in IBKR portfolio – may have been closed manually")
@@ -782,8 +789,7 @@ def _adopt_orphan_shorts(orphans, now_et):
             active_positions[ticker] = {
                 'shares': abs(int(p.position)), 'entry_price': p.averageCost,
                 'alert_price': p.averageCost, 'contract': contract, 'direction': 'SHORT',
-                # backdated so the time exit fires on the next pass
-                'entry_time': now_et - timedelta(minutes=SHORT_TIME_EXIT_MIN),
+                'entry_time': now_et, 'exit_after_min': 0,   # time exit covers it next pass
                 'strategies': [],
             }
             save_positions_state()
@@ -1144,9 +1150,6 @@ def check_time_exits():
         return
     if TRADE_DIRECTION != 'SHORT':
         return
-    if SHORT_TIME_EXIT_MIN is None:
-        return
-
     now = get_et()
 
     with positions_lock:
@@ -1157,7 +1160,8 @@ def check_time_exits():
                and not p.get('stop_triggered')   # don't double-fire if SL also fired
                and not p.get('eod_sell_order_id')  # EOD cover already sent (else we end up long)
                and p.get('entry_time') is not None
-               and _hold_seconds(p['entry_time'], now) / 60 >= SHORT_TIME_EXIT_MIN
+               and p.get('exit_after_min', SHORT_TIME_EXIT_MIN) is not None   # adopted: 0
+               and _hold_seconds(p['entry_time'], now) / 60 >= p.get('exit_after_min', SHORT_TIME_EXIT_MIN)
         ]
 
     if not candidates:
@@ -1192,7 +1196,7 @@ def check_time_exits():
 
             logger.warning(
                 f"⏱️  {ticker}: time exit fired  "
-                f"(age {age_min:.1f}min ≥ {SHORT_TIME_EXIT_MIN:g}min)  "
+                f"(age {age_min:.1f}min ≥ {pos.get('exit_after_min', SHORT_TIME_EXIT_MIN):g}min)  "
                 f"→ BUY LIMIT {pos['shares']} @ {fmt(limit_price)} "
                 f"(market {fmt(market_price)}, ID: {cover_order_id})"
             )
@@ -2058,11 +2062,11 @@ _scan_prev = None          # (ET day, symbols on the last good poll); None until
 _scan_last = float('-inf')  # monotonic time of the last poll (macOS monotonic starts near 0)
 
 def poll_scanner():
-    """Queue a short for each stock newly listed on the +25% gainers scan. IBKR thread only.
+    """Queue a short for each stock newly listed on the +MIN_PCT_CHANGE% gainers scan. IBKR thread only.
     Outcomes after QUEUED (fill / no fill / restricted) land in the trade logs and failed_trades.csv."""
     global _scan_prev, _scan_last
     if (time.monotonic() - _scan_last < SCAN_POLL_SEC or not ib.isConnected()
-            or not is_rth() or is_past_eod_cutoff()):
+            or not is_rth() or is_past_eod_cutoff() or get_et().time() >= ENTRY_END_ET):
         return
     _scan_last = time.monotonic()
     day = get_et().strftime('%Y-%m-%d')
@@ -2385,8 +2389,8 @@ if __name__ == "__main__":
     logger.info(f"   Rule       : one short per stock per day")
     logger.info(f"   Trade size : ${TRADE_AMOUNT}")
     logger.info(f"   Entry      : SHORT DAY limit (live bid × {BID_LIMIT_MULTIPLIER}, else prev close × {1 + MIN_PCT_CHANGE/100:g} × {1 - IOC_LIMIT_PCT/100:g})")
-    logger.info(f"   Exit       : cover after {SHORT_TIME_EXIT_MIN:g}min, EOD safety net {EOD_BEFORE_CLOSE_MIN}min before close (15:45 ET, 12:45 half days)")
-    logger.info(f"   Hours      : 04:00 ET to the EOD close")
+    logger.info(f"   Exit       : {f'cover after {SHORT_TIME_EXIT_MIN:g}min, ' if SHORT_TIME_EXIT_MIN else 'hold, '}EOD cover {EOD_BEFORE_CLOSE_MIN}min before close (15:45 ET, 12:45 half days)")
+    logger.info(f"   Hours      : 04:00–{ENTRY_END_ET:%H:%M} ET entries, +{MIN_PCT_CHANGE:g}% trigger")
     log_separator("=")
 
     threading.Thread(target=connect_ibkr_thread, daemon=True).start()

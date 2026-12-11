@@ -29,9 +29,11 @@ import logging as _lg  # keep test output out of the live logs/bot.log
 for _l in (_lg.getLogger(), bot.logger):
     for _h in list(_l.handlers):
         if isinstance(_h, _lg.FileHandler): _l.removeHandler(_h)
+_mpc, bot.MIN_PCT_CHANGE = bot.MIN_PCT_CHANGE, 25.0  # arithmetic checks below assume +25%
 assert bot.trigger_price(2.00) == 2.50
 assert bot.round_tick(bot.trigger_price(2.00) * (1 - bot.IOC_LIMIT_PCT / 100), up=False) == 2.42  # place_order's no-quote limit
 assert bot.round_tick(bot.trigger_price(0.40) * (1 - bot.IOC_LIMIT_PCT / 100), up=False) == 0.485
+bot.MIN_PCT_CHANGE = _mpc
 # Yesterday's close = last Alpaca daily bar dated before today (ET); today's partial bar is ignored.
 bars = {"ABC": [{"t": "2026-11-02T05:00:00Z", "c": 1.0}, {"t": "2026-11-03T05:00:00Z", "c": 2.0},
                 {"t": "2026-11-04T05:00:00Z", "c": 3.0}],
@@ -218,7 +220,7 @@ assert 'WTF' not in bot.active_positions
 bot._last_reconcile = None; bot.reconcile_portfolio()
 a = bot.active_positions['WTF']
 assert a['shares'] == 85 and a['entry_price'] == 1.14 and bot.ib.placed == []
-assert bot._hold_seconds(a['entry_time'], bot.get_et()) / 60 >= bot.SHORT_TIME_EXIT_MIN  # time exit covers it now
+assert a['exit_after_min'] == 0  # its own time exit covers it next pass, even with hold-to-EOD
 
 # 5. A rejected exit re-arms at most TIME_EXIT_MAX_TRIES times, then waits for EOD (no 1/s order loop).
 _at_et(14, 0); closes.clear()
@@ -245,3 +247,38 @@ assert 'WTF' not in bot.active_positions
 for n, v in _saved.items(): setattr(bot, n, v)
 bot._log_position_close = _real_close; bot.active_positions.clear()
 print("exit settlement ok")
+
+# Strategy Dec 11: hold to the EOD cover (no 30-min exit) — except adopted carry-overs, which
+# still get an immediate time exit; and no new shorts after ENTRY_END_ET (09:30 ET).
+_saved = {n: getattr(bot, n) for n in ('ib', 'save_positions_state', '_ibkr_time_cache', 'SHORT_TIME_EXIT_MIN')}
+bot.save_positions_state = lambda: None
+bot.SHORT_TIME_EXIT_MIN = None
+_at_et(5, 0)
+bot.ib = FakeIB([], [SN(contract=SN(symbol='A'), position=-10, marketPrice=1.0),
+                     SN(contract=SN(symbol='B'), position=-10, marketPrice=1.0)])
+bot.active_positions.clear()
+bot.active_positions['A'] = _pos(10, contract=SN(symbol='A'), exit_after_min=0)   # adopted
+bot.active_positions['B'] = _pos(10, contract=SN(symbol='B'))                     # normal entry
+bot.check_time_exits()
+assert bot.ib.placed == [('BUY', 10)] and bot.active_positions['A']['time_exit_fired'], bot.ib.placed
+assert not bot.active_positions['B'].get('time_exit_fired')
+bot._scan_last = float('-inf'); _at_et(9, 31); bot.poll_scanner()
+assert bot._scan_last == float('-inf')          # gated: no poll after the entry window
+# exit_after_min survives a restart, and a short carried from an earlier day is covered at once.
+import tempfile, os as _os
+_saved_file = bot.POSITIONS_STATE_FILE
+bot.POSITIONS_STATE_FILE = _os.path.join(tempfile.mkdtemp(), 'positions_state.json')   # never the live file
+bot.save_positions_state = _saved['save_positions_state']
+_at_et(5, 0)
+bot.active_positions.clear()
+bot.active_positions['A'] = _pos(10, contract=SN(symbol='A'), exit_after_min=0)                       # adopted today
+bot.active_positions['C'] = _pos(10, contract=SN(symbol='C'), entry_time=bot.get_et() - _dtm.timedelta(days=1))  # yesterday
+with bot.positions_lock: bot.save_positions_state()
+bot.active_positions.clear()
+bot.ib = FakeIB([], [SN(contract=SN(symbol=t), position=-10) for t in 'AC'])
+bot.load_positions_state()
+assert bot.active_positions['A']['exit_after_min'] == 0 and bot.active_positions['C']['exit_after_min'] == 0
+bot.POSITIONS_STATE_FILE = _saved_file
+for n, v in _saved.items(): setattr(bot, n, v)
+bot.active_positions.clear()
+print("entry window ok")
