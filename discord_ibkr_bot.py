@@ -159,8 +159,7 @@ SHORT_TIME_EXIT_LIMIT_BUFFER_PCT = 2.0
 # End-of-day forced close – single market sell submitted at this time (ET).
 # tif='DAY' so unfilled sells auto-cancel at market close.
 # Reconciliation picks up any survivors the next trading day.
-EOD_CLOSE_HOUR   = 15
-EOD_CLOSE_MINUTE = 45
+EOD_BEFORE_CLOSE_MIN = 15   # cover this long before the market close (15:45 ET, or 12:45 on half days)
 
 # Maximum age (seconds) for a queued order before it's considered stale.
 # If the IBKR thread is blocked, orders can sit in the queue for hours.
@@ -206,6 +205,7 @@ def _refresh_server_time():
         logger.debug(f"Server time: {utc_dt.astimezone(ET).strftime('%H:%M:%S ET')}")
     except Exception as e:
         logger.debug(f"Server time refresh failed: {e}")
+    _refresh_market_close()  # once per day; also runs at startup and after reconnects
 
 def get_et():
     """Current time in ET from the IBKR server clock. Thread-safe.
@@ -227,13 +227,49 @@ def is_rth():
     close_ = now_et.replace(hour=16, minute=0,  second=0, microsecond=0)
     return now_et.weekday() < 5 and open_ <= now_et <= close_
 
+_market_close = None  # (ET date, (hour, minute)) from IBKR's liquidHours for that day
+
+def market_close_from_hours(liquid_hours, day):
+    """Regular-session close (hour, minute) for `day` from IBKR's liquidHours
+    ("20261224:0930-20261224:1300;20261225:CLOSED;..."). A CLOSED day gives (16, 0)
+    (no session, so the cutoff is unused); None means today wasn't found – don't trust it."""
+    d = day.strftime('%Y%m%d')
+    for seg in liquid_hours.split(';'):
+        if seg == d + ':CLOSED':
+            return 16, 0
+        start, _, end = seg.partition('-')
+        if start.startswith(d + ':') and end.startswith(d + ':'):  # skips overnight sessions
+            return int(end[9:11]), int(end[11:13])
+    return None
+
+def _refresh_market_close():
+    """Fetch today's close from IBKR once per ET day (half days close 13:00). IBKR thread only."""
+    global _market_close
+    today = get_et().date()
+    if _market_close and _market_close[0] == today:
+        return
+    try:
+        hours = ib.reqContractDetails(Stock('SPY', 'SMART', 'USD'))[0].liquidHours
+        close = market_close_from_hours(hours, today)
+        if close is None:  # unknown format/unlisted: retry next refresh, 16:00 meanwhile
+            logger.warning(f"⚠️  Today missing from IBKR market hours, assuming 16:00 ET: {hours[:60]}")
+            return
+        _market_close = (today, close)
+        logger.info(f"🕐 Market closes {close[0]:02d}:{close[1]:02d} ET today")
+    except Exception as e:
+        logger.warning(f"⚠️  Market hours fetch failed, assuming 16:00 ET: {e}")
+
+def eod_cutoff(now_et):
+    """EOD close time today: EOD_BEFORE_CLOSE_MIN before the market close (16:00 if unknown)."""
+    mc = _market_close
+    h, m = mc[1] if mc and mc[0] == now_et.date() else (16, 0)
+    return now_et.replace(hour=h, minute=m, second=0, microsecond=0) - timedelta(minutes=EOD_BEFORE_CLOSE_MIN)
+
 def is_past_eod_cutoff():
     """True if current IBKR server time is at or past the EOD close cutoff.
     Used to reject new entries that would never be caught by EOD close."""
     now_et = get_et()
-    cutoff = now_et.replace(hour=EOD_CLOSE_HOUR, minute=EOD_CLOSE_MINUTE,
-                            second=0, microsecond=0)
-    return now_et >= cutoff
+    return now_et >= eod_cutoff(now_et)
 
 
 # ============ LOGGING SETUP ============
@@ -1097,7 +1133,7 @@ _eod_closed_today = None   # date when EOD sells were submitted (prevents re-sub
 _eod_last_log_time = 0.0   # monotonic timestamp of last EOD status log (throttle to ~10s)
 
 def check_eod_close():
-    """Fire-and-forget EOD close at EOD_CLOSE_HOUR:EOD_CLOSE_MINUTE ET.
+    """Fire-and-forget EOD close at eod_cutoff() (15:45 ET, 12:45 on half days).
 
     Design:
       - ONE market sell per position, tif='DAY' (no outsideRth).
@@ -1117,8 +1153,7 @@ def check_eod_close():
     if now_et.weekday() >= 5:
         return
 
-    eod = now_et.replace(hour=EOD_CLOSE_HOUR, minute=EOD_CLOSE_MINUTE,
-                          second=0, microsecond=0)
+    eod = eod_cutoff(now_et)
     if now_et < eod:
         return
 
@@ -2253,8 +2288,8 @@ if __name__ == "__main__":
     logger.info(f"   Rule       : one short per stock per day")
     logger.info(f"   Trade size : ${TRADE_AMOUNT}")
     logger.info(f"   Entry      : SHORT DAY limit (live bid × {BID_LIMIT_MULTIPLIER}, else prev close × {1 + MIN_PCT_CHANGE/100:g} × {1 - IOC_LIMIT_PCT/100:g})")
-    logger.info(f"   Exit       : cover after {SHORT_TIME_EXIT_MIN:g}min, EOD safety net @ {EOD_CLOSE_HOUR:02d}:{EOD_CLOSE_MINUTE:02d} ET")
-    logger.info(f"   Hours      : 04:00–{EOD_CLOSE_HOUR:02d}:{EOD_CLOSE_MINUTE:02d} ET entries")
+    logger.info(f"   Exit       : cover after {SHORT_TIME_EXIT_MIN:g}min, EOD safety net {EOD_BEFORE_CLOSE_MIN}min before close (15:45 ET, 12:45 half days)")
+    logger.info(f"   Hours      : 04:00 ET to the EOD close")
     log_separator("=")
 
     threading.Thread(target=connect_ibkr_thread, daemon=True).start()

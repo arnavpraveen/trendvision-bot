@@ -119,3 +119,26 @@ for _ in range(4):
     bot.step_orders(working)
 assert steps == [1, 3, 3, 3] and working == []
 print("parallel orders ok")
+
+# EOD close follows IBKR's real market close (half days close at 13:00 ET), 15 min early.
+from datetime import date, datetime as _dt
+hrs = ("20261223:0930-20261223:1600;20261224:0930-20261224:1300;20261225:CLOSED;"
+       "20261215:2100-20261216:2000;20261216:0930-20261216:1600")
+assert bot.market_close_from_hours(hrs, date(2026, 12, 24)) == (13, 0)
+assert bot.market_close_from_hours(hrs, date(2026, 12, 16)) == (16, 0)   # skips the overnight session
+assert bot.market_close_from_hours(hrs, date(2026, 12, 25)) == (16, 0)  # CLOSED: found, cutoff unused
+assert bot.market_close_from_hours(hrs, date(2026, 12, 26)) is None      # not listed: don't cache, retry
+assert bot.market_close_from_hours("20261224:0930-1300", date(2026, 12, 24)) is None  # unknown format
+bot._market_close = None
+class _FakeIB:
+    def reqContractDetails(self, c):
+        class D: liquidHours = "20261211:0930-20261211:1600"
+        return [D()]
+_real_ib, bot.ib = bot.ib, _FakeIB()
+bot._refresh_market_close()   # today isn't in the fake hours → must not be cached
+bot.ib = _real_ib
+assert bot._market_close is None
+bot._market_close = (date(2026, 12, 24), (13, 0))
+assert bot.eod_cutoff(_dt(2026, 12, 24, 12, 0, tzinfo=bot.ET)).strftime("%H:%M") == "12:45"
+assert bot.eod_cutoff(_dt(2026, 12, 23, 12, 0, tzinfo=bot.ET)).strftime("%H:%M") == "15:45"  # stale cache → normal day
+print("half day ok")
