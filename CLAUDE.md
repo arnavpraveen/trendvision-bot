@@ -21,5 +21,6 @@ IBKR **paper** short-selling bot (account DUP840887). The IBKR scanner flags US 
 - No market-data subscription: quotes are 15-min delayed, the bid is always N/A, `marketPrice` lags.
 - IBKR codes: 201 restricted; 202 with an empty reason is our own cancel (only a stated reason is a price cap); 404 locating borrow; 2161 price cap notice. ib_insync doesn't put warnings in `trade.log` — read them via `ib.errorEvent`.
 - The Gateway re-login fails nightly ~21:15 PT; the watchdog relaunches it and the bot reconnects. Normal.
+- Gateway version: `TWS_MAJOR_VRSN` in `~/ibc/gatewaystartmacos.sh` (10.50 stable since Dec 11 2026; IBC 3.24.2). To upgrade when IBKR warns: download `https://download2.interactivebrokers.com/installers/ibgateway/stable-standalone/ibgateway-stable-standalone-macosx-x64.dmg` on the host, `hdiutil attach`, run `"IB Gateway X Installer.app/Contents/MacOS/JavaApplicationStub" -q -dir "$HOME/Applications/IB Gateway X"`, bump `TWS_MAJOR_VRSN`, `launchctl kickstart -k gui/$(id -u)/com.srv.tradingbot.ibgateway` after the close. Keep the old folder for rollback.
 - ABPO and QH are old longs; leave them (ABPO is in `RECONCILE_IGNORE`; SHORT mode ignores longs).
 - Never print `.env`, `~/ibc/config.ini` or any key/token. Logs append (`>>`).
