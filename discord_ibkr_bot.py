@@ -110,7 +110,22 @@ MAX_PRICE             = 500.0  # alerts above this price are ignored
 MIN_PCT_CHANGE        = 50.0   # only trade alerts already up this much (None = trade all).
                                # Dec 11 2026: 50% (was 25%) – together with ENTRY_END_ET and hold-to-EOD,
                                # +$9.34/trade out of sample vs −$0.54 (research/backtest_report.txt, EXPERIMENTS.md).
+ENTRY_START_ET        = dtime(4, 0)   # new shorts only in [ENTRY_START_ET, ENTRY_END_ET)
 ENTRY_END_ET          = dtime(9, 30)  # no new shorts from this ET time on (premarket gappers only)
+# strategy.json (next to this file) overrides MIN_PCT_CHANGE, the entry window and SHORT_TIME_EXIT_MIN at
+# startup. It is re-chosen each month by research/regime.py (walk-forward, see EXPERIMENTS.md).
+STRATEGY_FILE         = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'strategy.json')
+
+
+def load_strategy(path):
+    """(trig_pct, entry_start, entry_end, hold_min) from strategy.json; ValueError if anything is off."""
+    d = json.load(open(path))
+    hm = lambda k: datetime.strptime(d[k], '%H:%M').time()
+    trig, start, end, hold = float(d['trig_pct']), hm('entry_start'), hm('entry_end'), d['hold_min']
+    hold = None if hold is None else float(hold)
+    if not (20 <= trig <= 500 and dtime(4, 0) <= start < end <= dtime(15, 45) and (hold is None or hold > 0)):
+        raise ValueError(f"bad strategy {d}")
+    return trig, start, end, hold
 
 # Real-time quote settings
 QUOTE_WAIT_SEC        = 1.0    # max seconds to wait for streaming bid after reqMktData
@@ -2066,7 +2081,7 @@ def poll_scanner():
     Outcomes after QUEUED (fill / no fill / restricted) land in the trade logs and failed_trades.csv."""
     global _scan_prev, _scan_last
     if (time.monotonic() - _scan_last < SCAN_POLL_SEC or not ib.isConnected()
-            or not is_rth() or is_past_eod_cutoff() or get_et().time() >= ENTRY_END_ET):
+            or not is_rth() or is_past_eod_cutoff() or not ENTRY_START_ET <= get_et().time() < ENTRY_END_ET):
         return
     _scan_last = time.monotonic()
     day = get_et().strftime('%Y-%m-%d')
@@ -2078,7 +2093,7 @@ def poll_scanner():
         logger.warning(f"Scanner poll failed: {e!r}")
         return
     listed = {r.contractDetails.contract.symbol: r.rank for r in rows}
-    if _scan_prev is None and get_et().time() >= dtime(4, 10):
+    if _scan_prev is None and get_et().time() >= (datetime.combine(date.min, ENTRY_START_ET) + timedelta(minutes=10)).time():
         # Restarted mid-session: these were listed before we came up (some for hours) –
         # shorting them now isn't the strategy. Only later additions count as new.
         _scan_prev = (day, set(listed))
@@ -2324,6 +2339,12 @@ if __name__ == "__main__":
     logger.info("Starting bot...")
     log_separator("=")
 
+    try:
+        MIN_PCT_CHANGE, ENTRY_START_ET, ENTRY_END_ET, SHORT_TIME_EXIT_MIN = load_strategy(STRATEGY_FILE)
+        logger.info(f"📐 Strategy from strategy.json: {json.load(open(STRATEGY_FILE)).get('rule')}")
+    except Exception as e:   # missing/bad file: keep the defaults above, loudly
+        logger.error(f"❌ strategy.json not used ({e!r}) – trading the built-in defaults")
+
     if not (os.environ.get("ALPACA_API_KEY") and os.environ.get("ALPACA_SECRET_KEY")):
         logger.error("❌ ALPACA_API_KEY / ALPACA_SECRET_KEY not set – add them to .env (needed for prev close)")
         exit(1)
@@ -2390,7 +2411,7 @@ if __name__ == "__main__":
     logger.info(f"   Trade size : ${TRADE_AMOUNT}")
     logger.info(f"   Entry      : SHORT DAY limit (live bid × {BID_LIMIT_MULTIPLIER}, else prev close × {1 + MIN_PCT_CHANGE/100:g} × {1 - IOC_LIMIT_PCT/100:g})")
     logger.info(f"   Exit       : {f'cover after {SHORT_TIME_EXIT_MIN:g}min, ' if SHORT_TIME_EXIT_MIN else 'hold, '}EOD cover {EOD_BEFORE_CLOSE_MIN}min before close (15:45 ET, 12:45 half days)")
-    logger.info(f"   Hours      : 04:00–{ENTRY_END_ET:%H:%M} ET entries, +{MIN_PCT_CHANGE:g}% trigger")
+    logger.info(f"   Hours      : {ENTRY_START_ET:%H:%M}–{ENTRY_END_ET:%H:%M} ET entries, +{MIN_PCT_CHANGE:g}% trigger")
     log_separator("=")
 
     threading.Thread(target=connect_ibkr_thread, daemon=True).start()

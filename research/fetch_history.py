@@ -7,7 +7,9 @@ Writes only under research/. Resumable: steps whose output exists are skipped.
   research/hist_candidates.csv symbol,day,gap (max(open,high)/prev close, split-adjusted)
   research/bars_hist/DAY.csv   1-min bars, same columns as bars_alpaca/
 
-Run on the host from ~/srv/tradingbot:  venv_bot/bin/python -u research/fetch_history.py [START END]
+Run on the host from ~/srv/tradingbot:  venv_bot/bin/python -u research/fetch_history.py [START END [TAG]]
+TAG suffixes the outputs (hist_candidates{TAG}.csv, daily_hist{TAG}.csv, bars_hist{TAG}/) so another period can be
+fetched without touching the first: e.g. `2026-01-30 2026-12-10 26` (START is the day before the first gap day).
 """
 import os
 import sys
@@ -25,7 +27,7 @@ from fetch_alpaca_bars import FIELDS, fetch_day, get  # noqa: E402
 from fetch_data import session  # noqa: E402
 
 R = ROOT / "research"
-START, END = (sys.argv[1:3] if len(sys.argv) > 2 else ("2023-01-03", "2026-01-30"))
+START, END, TAG = (sys.argv[1:4] + [""])[:3] if len(sys.argv) > 2 else ("2023-01-03", "2026-01-30", "")
 GAP = 1.30                       # loose screen; the backtest applies the real +50% trigger on minute bars
 EXCHANGES = {"NASDAQ", "NYSE", "AMEX", "ARCA", "BATS"}
 BARS = "https://data.alpaca.markets/v2/stocks/bars"
@@ -56,7 +58,7 @@ def daily_chunk(s, syms, adjustment):
 
 
 def screen(s, syms):
-    cand_f, daily_f = R / "hist_candidates.csv", R / "daily_hist.csv"
+    cand_f, daily_f = R / f"hist_candidates{TAG}.csv", R / f"daily_hist{TAG}.csv"
     if cand_f.exists():
         return pd.read_csv(cand_f, keep_default_na=False)
     cands, keep = [], []
@@ -81,7 +83,7 @@ def screen(s, syms):
 
 
 def minute_bars(s, cands):
-    out = R / "bars_hist"
+    out = R / f"bars_hist{TAG}"
     out.mkdir(exist_ok=True)
     days = cands.groupby("day")["symbol"].apply(sorted)
     for n, (day, syms) in enumerate(days.items(), 1):

@@ -10,7 +10,26 @@ Rules for changes: at most one strategy change per day; every change has a test 
 - Live, Nov 23 – Dec 10 2026: 714 round trips, 32% winners, −$2,006.37 total, −$2.81 per trade (≈ $100 notional each).
 - Known data gaps in this period: partly filled time exits and next-morning reconcile covers were not logged, so some rows under-count covered shares.
 
-## 2026-12-11 — Experiment 1: premarket +50% gappers, held to the EOD cover
+## 2026-12-11 — Experiment 2: monthly re-selected rule (replaces Experiment 1 before its first trade)
+- **Why:** Experiment 1 (+50%, 04:00–09:30, hold to EOD) was +$9/trade on 2026 but −$2.30/trade on 2023–25. The user asked for period-specific rules that adapt as we go.
+- **Change:** the bot reads `strategy.json` at startup (trigger %, entry window, hold). `research/regime.py` scores 80 rules (trigger +35/50/75/100% × windows 04–05, 04–07, 04–09:30, 09:30–15:45, all day × hold 30/60/120/EOD) month by month on every US-listed gapper, Jan 2023–Dec 2026 (25.6k ticker-days), and `--select` picks next month's rule = **best total over the trailing 12 months (`reselect:12`)**. Re-selected on the first daily run of each month (daily task step 4b). New: `ENTRY_START_ET`. First pick (Dec 2026 and Jan 2027): **+100% trigger, 04:00–09:30, hold to EOD**.
+- **Walk-forward test** (each month chosen from earlier months only; the variant chosen on 2024, judged on Jan 2025–Dec 2026, $100/trade, $1/order, slippage calibrated on live fills):
+
+  | 2025–26 (meta-test) | total | $/trade | months + | max DD |
+  |---|---|---|---|---|
+  | Experiment 1 rule, fixed | −$3,126 | −$0.96 | 8/24 | $5,656 |
+  | best rule on 2023–24, fixed (in-sample for 2024) | +$12,722 | +$3.33 | 19/24 | $1,298 |
+  | **reselect:12 (live)** | **+$12,472** | **+$5.73** | **21/24** | **$936** |
+  | reselect:3 | +$10,659 | +$4.31 | 19/24 | $610 |
+  | hindsight best each month (ceiling) | +$24,061 | +$8.26 | 24/24 | $0 |
+
+  Re-selecting every 1–3 months chases noise (more switches, no better). Staying flat when nothing worked ("gate"/"+flat") never helped. The current pick alone is positive every year: 2023 +$9.99/trade (n=287), 2024 +$8.04 (551), 2025 +$6.91 (661), 2026 +$11.51 (738); ~2.8 trades/day.
+- **Caveats:** the universe isn't shortability-filtered (live can't borrow some names; on live days the unfilled ones were the better trades), the model has run ~$0.70/trade optimistic vs live, and the worst backtest trade is −$1,473 on $100 (no stop; a +100% gapper that keeps running). The backtest also fills at any later bar in the window that trades ≥0.97× the trigger; the bot gives up on an entry after ~30–90 s and never retries, so live will miss some backtest fills.
+- **Judge it on:** live $/trade net of fees vs the baseline −$2.81 and an expected ~+$4–5 (backtest minus the calibration gap and borrow misses). Inconclusive before ~60 trades (~4 weeks at ~3/day). Revert to research if it's below −$2/trade after 60+ trades, or if one tail trade exposes a sizing/borrow problem. Monthly rule switches are part of this experiment, not new ones; log each month's pick here.
+- **Monthly picks:** Dec 2026 → trig2 04-0930 holdEOD.
+- **Result:** _pending_
+
+## 2026-12-11 — Experiment 1: premarket +50% gappers, held to the EOD cover (superseded by Experiment 2 before trading)
 - **Hypothesis:** the live loss is mostly fees (~$1.90 of the −$2.81/trade) on 30-min holds that don't move enough, plus regular-hours entries (−$3.28/trade, 90% of the loss). Large premarket gappers fade over the day.
 - **Change (one experiment, three settings — each alone failed a holdout, only the combination held):** `MIN_PCT_CHANGE` 25 → 50 (scanner filter and trigger), new `ENTRY_END_ET = 09:30` (no new shorts after), `SHORT_TIME_EXIT_MIN` 30 → None (hold to the 15:45 cover). Adopted orphan shorts still get an immediate time exit.
 - **Backtest** (`research/backtest_report.txt`, $1/order fees, calibrated slippage; the model is ~$0.70/trade optimistic vs live): train Feb–Jul +$9.82/trade (n=1277), test Jul 31–Oct 15 **+$9.34/trade** (n=530, 78% win, max DD $651, 4/4 months +) vs baseline −$0.54; live-era shortable ticker-days +$8.74 (n=76). Every month Feb–Dec positive; neighbours (+35/+75%, 08:00 cutoff, 120-min hold) stay positive; a 30-min hold kills it.

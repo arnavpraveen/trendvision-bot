@@ -39,7 +39,7 @@ ENTRY_SLIP, EXIT_SLIP, STOP_SLIP = 0.0, 0.0, 0.01  # overwritten by calibrate()
 
 # ---------------------------------------------------------------- data
 def prev_close_table():
-    d = pd.concat([pd.read_csv(R / f, keep_default_na=False, na_values={"c_raw": [""], "c_adj": [""]}) for f in ("daily_tv.csv", "daily_live.csv", "daily_hist.csv")
+    d = pd.concat([pd.read_csv(R / f, keep_default_na=False, na_values={"c_raw": [""], "c_adj": [""]}) for f in ("daily_tv.csv", "daily_live.csv", *sorted(p.name for p in R.glob("daily_hist*.csv")))
                    if (R / f).exists()], ignore_index=True)
     d = d.drop_duplicates(["symbol", "day"], keep="last").sort_values(["symbol", "day"])
     d["prev_adj"] = d.groupby("symbol")["c_adj"].shift()
@@ -47,9 +47,9 @@ def prev_close_table():
     return d.dropna(subset=["pc"]).set_index(["symbol", "day"])["pc"]
 
 
-def load_events(cache=R / "events.pkl"):
+def load_events(cache=R / "events.pkl", files=None):
     """{(day, sym): dict(m, o, h, l, c, pc, src)} for ticker-days whose high reached +25% before 15:45."""
-    files = [(p, "tv") for p in sorted((ROOT / "bars_alpaca").glob("2026-*.csv"))] + \
+    files = files or [(p, "tv") for p in sorted((ROOT / "bars_alpaca").glob("2026-*.csv"))] + \
             [(p, "live") for p in sorted((R / "bars_live").glob("2026-*.csv"))] + \
             [(p, "hist") for p in sorted((R / "bars_hist").glob("20*.csv"))]   # research/fetch_history.py
     # ponytail: pickle is safe here, it's our own cache written below; delete events.pkl to rebuild

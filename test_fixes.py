@@ -266,6 +266,7 @@ bot._scan_last = float('-inf'); _at_et(9, 31); bot.poll_scanner()
 assert bot._scan_last == float('-inf')          # gated: no poll after the entry window
 # exit_after_min survives a restart, and a short carried from an earlier day is covered at once.
 import tempfile, os as _os
+from datetime import time as dtime_
 _saved_file = bot.POSITIONS_STATE_FILE
 bot.POSITIONS_STATE_FILE = _os.path.join(tempfile.mkdtemp(), 'positions_state.json')   # never the live file
 bot.save_positions_state = _saved['save_positions_state']
@@ -282,3 +283,38 @@ bot.POSITIONS_STATE_FILE = _saved_file
 for n, v in _saved.items(): setattr(bot, n, v)
 bot.active_positions.clear()
 print("entry window ok")
+
+# strategy.json: the live rule (re-selected monthly by research/regime.py) is validated before the bot trades on it.
+import json as _json
+_tmp = _os.path.join(tempfile.mkdtemp(), 'strategy.json')
+def _w(**kw):
+    d = dict(rule='trig2 04-0930 holdEOD', trig_pct=100, entry_start='04:00', entry_end='09:30', hold_min=None) | kw
+    open(_tmp, 'w').write(_json.dumps(d)); return _tmp
+assert bot.load_strategy(_w()) == (100.0, dtime_(4, 0), dtime_(9, 30), None)
+assert bot.load_strategy(_w(hold_min=60, entry_start='09:30', entry_end='15:45'))[1:] == (dtime_(9, 30), dtime_(15, 45), 60.0)
+for bad in (dict(trig_pct=5), dict(entry_start='10:00', entry_end='09:30'), dict(hold_min=0), dict(entry_end='25:00')):
+    try:
+        bot.load_strategy(_w(**bad)); raise AssertionError(f"accepted {bad}")
+    except ValueError:
+        pass
+# entries only inside [ENTRY_START_ET, ENTRY_END_ET)
+_saved = {n: getattr(bot, n) for n in ('ib', '_ibkr_time_cache', 'ENTRY_START_ET', 'ENTRY_END_ET')}
+bot.ib = FakeIB(); bot.ENTRY_START_ET, bot.ENTRY_END_ET = dtime_(9, 30), dtime_(15, 45)
+bot._scan_last = float('-inf'); _at_et(8, 0); bot.poll_scanner()
+assert bot._scan_last == float('-inf')          # before the window: no poll
+# a window opening after 04:10 shorts what is already listed at the open (the backtest does); no restart seeding
+class _Seen(Exception): pass
+def _seen(day): raise _Seen
+_su = (bot.util.run, bot.traded_today)
+bot.ib.reqScannerDataAsync = lambda *a, **k: [SN(rank=0, contractDetails=SN(contract=SN(symbol='ZZ')))]
+bot.util.run, bot.traded_today = (lambda x, timeout=None: x), _seen
+bot._scan_prev, bot._scan_last = None, float('-inf'); _at_et(9, 31)
+try:
+    bot.poll_scanner(); raise AssertionError("seeded at the window open")
+except _Seen:
+    pass
+bot._scan_prev, bot._scan_last = None, float('-inf'); _at_et(10, 30); bot.poll_scanner()   # restart mid-window: seed
+assert bot._scan_prev[1] == {'ZZ'}
+bot.util.run, bot.traded_today = _su; bot._scan_prev = None
+for n, v in _saved.items(): setattr(bot, n, v)
+print("strategy file ok")
