@@ -14,3 +14,6 @@ run_data/
 trade_charts/
 bars_alpaca/
 *.csv.*
+research/*
+!research/*.py
+!research/*.sh

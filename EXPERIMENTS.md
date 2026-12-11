@@ -4,6 +4,8 @@ One entry per change to the live strategy, newest first. Each entry: date deploy
 
 Rules for changes: at most one strategy change per day; every change has a test or backtest behind it; never two strategy changes measured over the same days; reverting is a change too and gets its own entry.
 
+**Holdouts (since Dec 10 2026):** `research/backtest_report.txt` scores every rule on train (Feb–Jul 2026), test (Jul 31–Oct 15 2026), live-era (Oct 30 on) and **history 2023-25** (every US-listed gapper, Jan 2023–Jan 2026, ~17.6k ticker-days; `research/fetch_history.py`, one-off, already fetched). Choose rules on train only. A new rule must beat the current live rule on test, live-era AND history 2023-25, and must not lose money on history 2023-25 — a 2026-only edge has already fooled us once (Experiment 1).
+
 ## Baseline (before Dec 11 2026)
 - Live, Nov 23 – Dec 10 2026: 714 round trips, 32% winners, −$2,006.37 total, −$2.81 per trade (≈ $100 notional each).
 - Known data gaps in this period: partly filled time exits and next-morning reconcile covers were not logged, so some rows under-count covered shares.
@@ -14,6 +16,7 @@ Rules for changes: at most one strategy change per day; every change has a test 
 - **Backtest** (`research/backtest_report.txt`, $1/order fees, calibrated slippage; the model is ~$0.70/trade optimistic vs live): train Feb–Jul +$9.82/trade (n=1277), test Jul 31–Oct 15 **+$9.34/trade** (n=530, 78% win, max DD $651, 4/4 months +) vs baseline −$0.54; live-era shortable ticker-days +$8.74 (n=76). Every month Feb–Dec positive; neighbours (+35/+75%, 08:00 cutoff, 120-min hold) stay positive; a 30-min hold kills it.
 - **Risks:** ~4 trades/day, so it takes weeks to judge; no stop, fat right tail (worst backtest trade −$690 on $100); paper borrow is looser than real; more positions ride to the 15:45 market cover, so watch `EOD sell Cancelled` carry-overs.
 - **Judge it on:** live $/trade net of fees vs the baseline −$2.81 and vs the backtest's expected ~+$8 (after the −$0.70 calibration gap). Inconclusive before ~40 trades; revert if it's below −$2/trade after 60+ trades, or if a single carry-over/tail event exposes a bug.
+- **Dec 10, 3-year history check (before any live trade):** on history 2023-25 (never used for selection) the rule **loses −$2.30/trade** (n=3,556, 66% win, 13/37 months positive; by year 2023 +$0.27, 2024 −$3.27, 2025 −$2.84), vs −$5.06 for the old live rules (0/37 months positive). The loss is broad (every price band; entries 05:00–08:59 worst; 04:00 and 09:00 entries positive in both eras), not a tails/universe artifact. So: it beats the old rules in every period, but the +$9/trade 2026 edge looks regime-specific. Kept live (strictly better than what it replaced), with the expectation cut to "around break-even"; revert to research, not to the old rules, if it disappoints.
 - **Result:** _pending_
 
 ## 2026-12-11 — bug fixes, no strategy change (commit c201798)
