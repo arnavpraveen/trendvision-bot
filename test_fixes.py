@@ -132,7 +132,7 @@ assert bot.market_close_from_hours("20261224:0930-1300", date(2026, 12, 24)) is 
 bot._market_close = None
 class _FakeIB:
     def reqContractDetails(self, c):
-        class D: liquidHours = "20261211:0930-20261211:1600"
+        class D: liquidHours = "20200102:0930-20200102:1600"
         return [D()]
 _real_ib, bot.ib = bot.ib, _FakeIB()
 bot._refresh_market_close()   # today isn't in the fake hours → must not be cached
@@ -142,3 +142,102 @@ bot._market_close = (date(2026, 12, 24), (13, 0))
 assert bot.eod_cutoff(_dt(2026, 12, 24, 12, 0, tzinfo=bot.ET)).strftime("%H:%M") == "12:45"
 assert bot.eod_cutoff(_dt(2026, 12, 23, 12, 0, tzinfo=bot.ET)).strftime("%H:%M") == "15:45"  # stale cache → normal day
 print("half day ok")
+
+# ── Exit settlement, EOD double cover, orphan adoption (fake IB; CSV writers stubbed) ──
+import types, time as _time, datetime as _dtm
+closes = []
+_saved = {n: getattr(bot, n) for n in ('ib', 'log_trade', 'log_detailed_trade', 'log_strategy_trade',
+                                        'save_positions_state', '_ibkr_time_cache')}
+bot.log_trade = bot.log_detailed_trade = bot.log_strategy_trade = lambda *a, **k: None
+bot.save_positions_state = lambda: None
+_real_close = bot._log_position_close
+def _rec_close(t, p, price, qty, action='EOD_CLOSE'):
+    closes.append((t, qty, action))
+bot._log_position_close = _rec_close
+SN = types.SimpleNamespace
+def _trade(oid, sym, action, qty, status='Submitted', filled=0, avg=0.0):
+    return SN(order=SN(orderId=oid, action=action, totalQuantity=qty), contract=SN(symbol=sym),
+              orderStatus=SN(status=status, filled=filled, avgFillPrice=avg))
+class FakeIB:
+    def __init__(s, trades=(), portfolio=()):
+        s.t, s.p, s.placed, s.cancelled, s.on_sleep = list(trades), list(portfolio), [], [], None
+    def isConnected(s): return True
+    def trades(s): return s.t
+    def openTrades(s): return [t for t in s.t if t.orderStatus.status in ('Submitted', 'PreSubmitted', 'PendingSubmit')]
+    def portfolio(s): return s.p
+    def positions(s): return s.p
+    def cancelOrder(s, o): s.cancelled.append(o.orderId)
+    def placeOrder(s, c, o):
+        s.placed.append((o.action, o.totalQuantity)); t = _trade(900 + len(s.placed), c.symbol, o.action, o.totalQuantity)
+        s.t.append(t); return t
+    def sleep(s, x=0):
+        if s.on_sleep: s.on_sleep()
+    def qualifyContracts(s, *c): return list(c)
+def _pos(shares=340, **kw):
+    p = {'shares': shares, 'entry_price': 0.29, 'alert_price': 0.29, 'direction': 'SHORT', 'contract': SN(symbol='MGRX'),
+         'entry_time': bot.get_et() - _dtm.timedelta(minutes=40), 'strategies': []}
+    p.update(kw); return p
+def _at_et(h, m):  # pin the bot clock to a weekday at h:m ET
+    et = _dtm.datetime(2026, 12, 9, h, m, tzinfo=bot.ET)
+    bot._ibkr_time_cache = (et.astimezone(_dtm.timezone.utc), _time.monotonic())
+
+# 1. A time exit that ends partly filled logs its fill and frees the rest for a re-priced exit.
+_at_et(14, 0)
+bot.ib = FakeIB([_trade(50, 'MGRX', 'BUY', 340, 'Cancelled', 300, 0.2893)], [SN(contract=SN(symbol='MGRX'), position=-40)])
+bot.active_positions.clear(); bot.active_positions['MGRX'] = _pos(sl_order_id=50, time_exit_fired=True)
+bot.check_bracket_fills()
+p = bot.active_positions['MGRX']
+assert closes == [('MGRX', 300, 'BRACKET_SL')] and p['shares'] == 40, (closes, p['shares'])
+assert p['sl_order_id'] is None and not p['time_exit_fired'] and p['exit_tries'] == 1
+
+# 2. A working time exit older than TIME_EXIT_REPRICE_SEC is cancelled so it can be re-priced.
+bot.ib = FakeIB([_trade(51, 'MGRX', 'BUY', 40)])
+p.update(sl_order_id=51, time_exit_fired=True, sl_placed_mono=_time.monotonic() - bot.TIME_EXIT_REPRICE_SEC - 1)
+bot.check_bracket_fills()
+assert bot.ib.cancelled == [51]
+
+# 3. EOD never double-covers: the time exit fills while EOD cancels it → no market BUY.
+closes.clear(); _at_et(15, 46); bot._eod_closed_today = None
+te = _trade(52, 'MGRX', 'BUY', 340)
+bot.ib = FakeIB([te], [SN(contract=SN(symbol='MGRX'), position=-340)])
+def _fill(): te.orderStatus.status, te.orderStatus.filled, te.orderStatus.avgFillPrice = 'Filled', 340, 0.28
+bot.ib.on_sleep = _fill
+bot.active_positions.clear(); bot.active_positions['MGRX'] = _pos(sl_order_id=52, time_exit_fired=True)
+bot.check_eod_close()
+assert bot.ib.placed == [], bot.ib.placed
+
+# 4. Reconcile adopts an untracked short after seeing it twice (portfolio lag guard); no blind market order.
+_at_et(5, 0); bot.active_positions.clear(); bot.pending_tickers.clear(); bot._orphan_seen.clear()
+bot.ib = FakeIB([], [SN(contract=SN(symbol='WTF', localSymbol='WTF'), position=-85, averageCost=1.14, marketPrice=1.12)])
+bot._last_reconcile = None; bot.reconcile_portfolio()
+assert 'WTF' not in bot.active_positions
+bot._last_reconcile = None; bot.reconcile_portfolio()
+a = bot.active_positions['WTF']
+assert a['shares'] == 85 and a['entry_price'] == 1.14 and bot.ib.placed == []
+assert bot._hold_seconds(a['entry_time'], bot.get_et()) / 60 >= bot.SHORT_TIME_EXIT_MIN  # time exit covers it now
+
+# 5. A rejected exit re-arms at most TIME_EXIT_MAX_TRIES times, then waits for EOD (no 1/s order loop).
+_at_et(14, 0); closes.clear()
+bot.ib = FakeIB([_trade(60, 'MGRX', 'BUY', 40, 'Cancelled', 0)])
+bot.active_positions.clear(); bot.active_positions['MGRX'] = p = _pos(40, sl_order_id=60, time_exit_fired=True,
+                                                                         exit_tries=bot.TIME_EXIT_MAX_TRIES)
+bot.check_bracket_fills()
+assert p['time_exit_fired'] and p['sl_order_id'] is None and closes == []
+
+# 6. Inactive is not final: cancel it and keep tracking it, don't re-arm a second BUY.
+bot.ib = FakeIB([_trade(61, 'MGRX', 'BUY', 40, 'Inactive', 0)])
+p.update(sl_order_id=61, exit_tries=0)
+bot.check_bracket_fills()
+assert bot.ib.cancelled == [61] and p['sl_order_id'] == 61 and p['shares'] == 40
+
+# 7. No adoption while a BUY for that ticker is still working (e.g. an EOD cover IBKR hasn't filled).
+_at_et(5, 0); bot.active_positions.clear(); bot._orphan_seen.clear()
+bot.ib = FakeIB([_trade(70, 'WTF', 'BUY', 85)],
+                [SN(contract=SN(symbol='WTF', localSymbol='WTF'), position=-85, averageCost=1.14, marketPrice=1.12)])
+for _ in range(2):
+    bot._last_reconcile = None; bot.reconcile_portfolio()
+assert 'WTF' not in bot.active_positions
+
+for n, v in _saved.items(): setattr(bot, n, v)
+bot._log_position_close = _real_close; bot.active_positions.clear()
+print("exit settlement ok")

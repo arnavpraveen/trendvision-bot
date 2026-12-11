@@ -82,7 +82,7 @@ import time
 import asyncio
 import math
 import traceback
-from datetime import timezone
+from datetime import timezone, time as dtime
 
 import requests
 
@@ -155,6 +155,8 @@ SHORT_TIME_EXIT_MIN = 30.0
 # Wider than the stop buffer because price has had time to drift, so we
 # care less about precision and more about guaranteed fill.
 SHORT_TIME_EXIT_LIMIT_BUFFER_PCT = 2.0
+TIME_EXIT_REPRICE_SEC = 60   # unfilled time exit is cancelled and re-placed (buffer widens each try)
+TIME_EXIT_MAX_TRIES   = 4    # after this many re-placements (or rejections) leave it to the EOD cover
 
 # End-of-day forced close – single market sell submitted at this time (ET).
 # tif='DAY' so unfilled sells auto-cancel at market close.
@@ -615,6 +617,10 @@ def load_positions_state():
                             'time_exit_fired' : pos_data.get('time_exit_fired', False),
                             'direction'       : TRADE_DIRECTION,
                         }
+                        if datetime.fromisoformat(pos_data['entry_time']).date() < get_et().date():
+                            # Yesterday's exit orders are dead (DAY tif): re-arm the time exit
+                            active_positions[ticker].update(sl_order_id=None, eod_sell_order_id=None,
+                                                            time_exit_fired=False, stop_triggered=False)
                         logger.info(f"  ✅ {ticker}: {pos_data['shares']} shares @ {fmt(pos_data['entry_price'])}")
                     else:
                         logger.warning(f"  ⚠️  {ticker}: not found in IBKR portfolio – may have been closed manually")
@@ -673,7 +679,8 @@ def reconcile_portfolio():
         return
     rth_open  = now_et.replace(hour=9,  minute=30, second=0, microsecond=0)
     rth_close = now_et.replace(hour=16, minute=0,  second=0, microsecond=0)
-    if not (rth_open <= now_et <= rth_close):
+    # SHORT adopts orphans (limit time exit works outside RTH); LONG market-sells (RTH only)
+    if not (is_rth() if TRADE_DIRECTION == 'SHORT' else rth_open <= now_et <= rth_close):
         return
 
     # Throttle: run at most every 5 minutes
@@ -709,6 +716,9 @@ def reconcile_portfolio():
         if ticker not in tracked and ticker not in pending:
             orphans.append(pos)
 
+    if TRADE_DIRECTION == 'SHORT':
+        _adopt_orphan_shorts(orphans, now_et)
+        return
     if not orphans:
         return
 
@@ -752,6 +762,33 @@ def reconcile_portfolio():
 
         except Exception as e:
             logger.error(f"   ❌ {ticker}: orphan sell error: {e}")
+
+_orphan_seen = {}  # ticker → position size on the previous reconcile pass
+
+def _adopt_orphan_shorts(orphans, now_et):
+    """Track untracked shorts (fill lost on reconnect, late entry fill, EOD cover
+    cancelled at the close, restart) so the normal time exit covers and LOGS them.
+    Adopt only when the same size shows on two passes: the portfolio lags a just-
+    logged cover, and adopting that ghost would buy shares we don't owe (→ long)."""
+    global _orphan_seen
+    buying = {t.contract.symbol for t in ib.openTrades() if t.order.action == 'BUY'}
+    current = {p.contract.symbol: p for p in orphans if p.contract.symbol not in buying}
+    for ticker, p in current.items():
+        if _orphan_seen.get(ticker) != p.position:
+            continue
+        contract = Stock(ticker, 'SMART', 'USD')
+        ib.qualifyContracts(contract)
+        with positions_lock:
+            active_positions[ticker] = {
+                'shares': abs(int(p.position)), 'entry_price': p.averageCost,
+                'alert_price': p.averageCost, 'contract': contract, 'direction': 'SHORT',
+                # backdated so the time exit fires on the next pass
+                'entry_time': now_et - timedelta(minutes=SHORT_TIME_EXIT_MIN),
+                'strategies': [],
+            }
+            save_positions_state()
+        logger.warning(f"🧹 {ticker}: adopted orphan short {p.position} @ {fmt(p.averageCost)} – time exit will cover")
+    _orphan_seen = {t: p.position for t, p in current.items() if t not in active_positions}
 
 # ============ CONNECTION ============
 def connect_with_retry(max_retries=10, initial_delay=5):
@@ -895,7 +932,10 @@ def check_bracket_fills():
                 oid = t.order.orderId
                 if oid not in (tp_id, sl_id):
                     continue
-                if t.orderStatus.status != 'Filled':
+                status = t.orderStatus.status
+                if status != 'Filled':
+                    if oid == sl_id and TRADE_DIRECTION == 'SHORT':
+                        _settle_or_reprice_exit(ticker, pos, t, status)
                     continue
 
                 # A bracket leg filled
@@ -913,6 +953,41 @@ def check_bracket_fills():
 
         except Exception as e:
             logger.debug(f"Bracket check error for {ticker}: {e}")
+
+def _settle_or_reprice_exit(ticker, pos, trade, status):
+    """SHORT exit order not (fully) filled. Ended (Cancelled/Inactive): log what it
+    filled, shrink the position, free it for a fresh time exit. Still working past
+    TIME_EXIT_REPRICE_SEC: cancel it so the next pass settles and re-prices it."""
+    if status == 'Inactive':  # not necessarily final: cancel, settle once it reads Cancelled
+        if not pos.get('inactive_cancel_sent'):
+            pos['inactive_cancel_sent'] = True
+            ib.cancelOrder(trade.order)
+        return
+    if status in ('Cancelled', 'ApiCancelled'):
+        filled = int(trade.orderStatus.filled)
+        if filled:
+            _log_position_close(ticker, pos, trade.orderStatus.avgFillPrice, filled, 'BRACKET_SL')
+        with positions_lock:
+            pos['shares'] -= filled
+            if pos['shares'] <= 0:
+                active_positions.pop(ticker, None)
+                pending_tickers.discard(ticker)
+            else:
+                tries = pos.get('exit_tries', 0) + 1
+                # Past the cap (e.g. IBKR keeps rejecting it): stay "fired" so no new
+                # exit goes out; the EOD cover takes the rest.
+                pos.update(sl_order_id=None, time_exit_fired=tries > TIME_EXIT_MAX_TRIES,
+                           stop_triggered=False, exit_tries=tries)
+                pos.pop('sl_placed_mono', None)
+                pos.pop('inactive_cancel_sent', None)
+            save_positions_state()
+        if filled or pos['shares'] > 0:
+            logger.info(f"   ↩️  {ticker}: exit {status}, filled {filled} – {max(pos['shares'], 0)} left")
+    elif (not pos.get('eod_sell_order_id')
+          and time.monotonic() - pos.get('sl_placed_mono', float('inf')) > TIME_EXIT_REPRICE_SEC):
+        pos.pop('sl_placed_mono', None)  # cancel once; the Cancelled status re-arms it
+        ib.cancelOrder(trade.order)
+        logger.info(f"   🔁 {ticker}: time exit unfilled {TIME_EXIT_REPRICE_SEC}s – cancelling to re-price")
 
 # ============ SYNTHETIC STOP (SHORT) ============
 def check_synthetic_stops():
@@ -988,6 +1063,7 @@ def check_synthetic_stops():
                and p.get('stop_price') is not None
                and not p.get('stop_triggered')
                and not p.get('stop_window_expired')
+               and not p.get('time_exit_fired')
         ]
 
     if not candidates:
@@ -1104,7 +1180,8 @@ def check_time_exits():
             # at entry × buffer is still better than letting the position drift.
             market_price = pos['entry_price']
 
-        limit_price = round_tick(market_price * (1 + SHORT_TIME_EXIT_LIMIT_BUFFER_PCT / 100), up=True)
+        buffer_pct  = SHORT_TIME_EXIT_LIMIT_BUFFER_PCT * (1 + min(pos.get('exit_tries', 0), TIME_EXIT_MAX_TRIES))
+        limit_price = round_tick(market_price * (1 + buffer_pct / 100), up=True)
         age_min = _hold_seconds(pos['entry_time'], now) / 60
         try:
             cover_order            = LimitOrder('BUY', pos['shares'], limit_price)
@@ -1124,6 +1201,7 @@ def check_time_exits():
                 if ticker in active_positions:
                     active_positions[ticker]['time_exit_fired'] = True
                     active_positions[ticker]['sl_order_id']     = cover_order_id
+                    active_positions[ticker]['sl_placed_mono']  = time.monotonic()
                     save_positions_state()
         except Exception as e:
             logger.error(f"   ❌ {ticker}: time exit cover failed: {e}")
@@ -1263,7 +1341,12 @@ def check_eod_close():
                 except Exception:
                     pass
 
-                if eod_trade and eod_trade.orderStatus.status == 'Filled':
+                sl_working = any(t.order.orderId == pos.get('sl_order_id') and t.orderStatus.status in
+                                 ('Submitted', 'PreSubmitted', 'PendingSubmit', 'PendingCancel')
+                                 for t in ib.trades())
+                if eod_trade and eod_trade.orderStatus.status == 'Filled' and sl_working:
+                    still_working += 1  # let check_bracket_fills log the exit's own fill first
+                elif eod_trade and eod_trade.orderStatus.status == 'Filled':
                     exit_price = eod_trade.orderStatus.avgFillPrice
                     # Order's own fill count: the portfolio snapshot can lag a partial fill
                     _log_position_close(ticker, pos, exit_price, int(eod_trade.orderStatus.filled))
@@ -1309,6 +1392,14 @@ def check_eod_close():
             # Brief pause for cancellations to process
             if pos.get('tp_order_id') or pos.get('sl_order_id'):
                 ib.sleep(0.5)
+                # The exit may have (partly) filled before the cancel landed and the
+                # portfolio snapshot above can lag: cover only what is still short.
+                sl = next((t for t in ib.trades() if t.order.orderId == pos.get('sl_order_id')), None)
+                if sl is not None:
+                    sell_qty = min(sell_qty, pos['shares'] - int(sl.orderStatus.filled))
+                    if sell_qty <= 0:
+                        still_working += 1   # check_bracket_fills logs the fill next pass
+                        continue
 
             # ── Check for any existing close order from another source ────
             close_action = 'BUY' if TRADE_DIRECTION == 'SHORT' else 'SELL'
@@ -1963,7 +2054,7 @@ def log_signal(ticker, rank, prev_close, trigger, outcome):
         'trigger_price': trigger if trigger is not None else '', 'outcome': outcome,
     })
 
-_scan_prev = ('', set())   # (ET day, symbols on the last good poll)
+_scan_prev = None          # (ET day, symbols on the last good poll); None until the first poll
 _scan_last = float('-inf')  # monotonic time of the last poll (macOS monotonic starts near 0)
 
 def poll_scanner():
@@ -1983,7 +2074,13 @@ def poll_scanner():
         logger.warning(f"Scanner poll failed: {e!r}")
         return
     listed = {r.contractDetails.contract.symbol: r.rank for r in rows}
-    seen = _scan_prev[1] if _scan_prev[0] == day else set()
+    if _scan_prev is None and get_et().time() >= dtime(4, 10):
+        # Restarted mid-session: these were listed before we came up (some for hours) –
+        # shorting them now isn't the strategy. Only later additions count as new.
+        _scan_prev = (day, set(listed))
+        logger.info(f"🔭 Scanner seeded with {len(listed)} already-listed symbols (restart)")
+        return
+    seen = _scan_prev[1] if _scan_prev and _scan_prev[0] == day else set()
     new = [s for s in listed if s not in seen]
     _scan_prev = (day, set(listed))
     if not new:
