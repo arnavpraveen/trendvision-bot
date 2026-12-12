@@ -27,7 +27,8 @@ Rules for changes: at most one strategy change per day; every change has a test 
 - **Caveats:** the universe isn't shortability-filtered (live can't borrow some names; on live days the unfilled ones were the better trades), the model has run ~$0.70/trade optimistic vs live, and the worst backtest trade is −$1,473 on $100 (no stop; a +100% gapper that keeps running). The backtest also fills at any later bar in the window that trades ≥0.97× the trigger; the bot gives up on an entry after ~30–90 s and never retries, so live will miss some backtest fills.
 - **Judge it on:** live $/trade net of fees vs the baseline −$2.81 and an expected ~+$4–5 (backtest minus the calibration gap and borrow misses). Inconclusive before ~60 trades (~4 weeks at ~3/day). Revert to research if it's below −$2/trade after 60+ trades, or if one tail trade exposes a sizing/borrow problem. Monthly rule switches are part of this experiment, not new ones; log each month's pick here.
 - **Monthly picks:** Dec 2026 → trig2 04-0930 holdEOD.
-- **Result:** _pending_
+- **Result:** (live since the 2026-12-10 23:14 PT restart; P&L net of fees)
+  - Dec 11: 1 trade (GNLN, short $1.19 at 08:32 ET → EOD cover $1.10), +$7.27. Running: n=1, +$7.27/trade, 1/1 wins, worst +$7.27. Other signals didn't fill: PASW, BRNX restricted (201); TRNR (two tries), NXAT no locate fill below limit. Decision: **inconclusive** (n=1 ≪ 60), keep.
 
 ## 2026-12-11 — Experiment 1: premarket +50% gappers, held to the EOD cover (superseded by Experiment 2 before trading)
 - **Hypothesis:** the live loss is mostly fees (~$1.90 of the −$2.81/trade) on 30-min holds that don't move enough, plus regular-hours entries (−$3.28/trade, 90% of the loss). Large premarket gappers fade over the day.
