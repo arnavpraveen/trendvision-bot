@@ -29,6 +29,7 @@ Rules for changes: at most one strategy change per day; every change has a test 
 - **Monthly picks:** Dec 2026 → trig2 04-0930 holdEOD.
 - **Result:** (live since the 2026-12-10 23:14 PT restart; P&L net of fees)
   - Dec 11: 1 trade (GNLN, short $1.19 at 08:32 ET → EOD cover $1.10), +$7.27. Running: n=1, +$7.27/trade, 1/1 wins, worst +$7.27. Other signals didn't fill: PASW, BRNX restricted (201); TRNR (two tries), NXAT no locate fill below limit. Decision: **inconclusive** (n=1 ≪ 60), keep.
+  - Dec 14: 0 trades. One signal (FFAI +100% at 04:00 ET, $0.18), two DAY-limit tries at $0.1724 that didn't fill (price below limit). Running: n=1, +$7.27/trade, 1/1 wins, worst +$7.27. Health OK (scanner live all day, no errors, only ABPO/QH open). Decision: **inconclusive**, keep.
 
 ## 2026-12-11 — Experiment 1: premarket +50% gappers, held to the EOD cover (superseded by Experiment 2 before trading)
 - **Hypothesis:** the live loss is mostly fees (~$1.90 of the −$2.81/trade) on 30-min holds that don't move enough, plus regular-hours entries (−$3.28/trade, 90% of the loss). Large premarket gappers fade over the day.
