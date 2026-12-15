@@ -28,6 +28,9 @@ from fetch_data import session  # noqa: E402
 
 R = ROOT / "research"
 START, END, TAG = (sys.argv[1:4] + [""])[:3] if len(sys.argv) > 2 else ("2023-01-03", "2026-01-30", "")
+# The free SIP feed refuses the last 15 minutes: run after 20:15 ET for a same-day END, and cap the daily request.
+END_TS = min(pd.Timestamp(END, tz="America/New_York") + pd.Timedelta(days=1),
+             pd.Timestamp.now(tz="America/New_York") - pd.Timedelta(minutes=16)).isoformat()
 GAP = 1.30                       # loose screen; the backtest applies the real +50% trigger on minute bars
 EXCHANGES = {"NASDAQ", "NYSE", "AMEX", "ARCA", "BATS"}
 BARS = "https://data.alpaca.markets/v2/stocks/bars"
@@ -45,7 +48,7 @@ def assets(s):
 
 
 def daily_chunk(s, syms, adjustment):
-    rows, p = [], {"symbols": ",".join(syms), "timeframe": "1Day", "start": START, "end": END,
+    rows, p = [], {"symbols": ",".join(syms), "timeframe": "1Day", "start": START, "end": END_TS,
                    "limit": 10000, "feed": "sip", "adjustment": adjustment, "sort": "asc"}
     while True:
         d = get(s, p, url=BARS)

@@ -127,6 +127,23 @@ def load_strategy(path):
         raise ValueError(f"bad strategy {d}")
     return trig, start, end, hold
 
+
+# (name, trig_pct, entry_start, entry_end, hold_min) in disjoint entry windows; startup fills it from
+# strategy.json (+ challenger.json). Each scanner poll trades the one whose window contains now.
+CHALLENGER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'challenger.json')
+
+
+def active_strategy(t):
+    return next((s for s in STRATEGIES if s[2] <= t < s[3]), None)
+
+
+def add_challenger(path):
+    """Append challenger.json's rule; ValueError if invalid or its window overlaps another strategy's."""
+    c = load_strategy(path)
+    if any(c[1] < s[3] and s[2] < c[2] for s in STRATEGIES):
+        raise ValueError(f"challenger window {c[1]:%H:%M}-{c[2]:%H:%M} overlaps {STRATEGIES}")
+    STRATEGIES.append((json.load(open(path)).get('rule', 'challenger'),) + c)
+
 # Real-time quote settings
 QUOTE_WAIT_SEC        = 1.0    # max seconds to wait for streaming bid after reqMktData
 QUOTE_POLL_INTERVAL   = 0.1    # seconds between polls while waiting for quote
@@ -168,6 +185,7 @@ SHORT_STOP_WINDOW_MIN = None   # disabled along with the stop itself
 # 30 min was the sweet spot — captures most of the strategy edge before
 # late-day squeeze risk dominates.
 SHORT_TIME_EXIT_MIN = None   # Dec 11 2026: hold to the EOD cover (30-min exit lost after fees)
+STRATEGIES = [('built-in defaults', MIN_PCT_CHANGE, ENTRY_START_ET, ENTRY_END_ET, SHORT_TIME_EXIT_MIN)]
 
 # Buffer on the time-exit BUY LIMIT cover (market × (1 + buffer/100)).
 # Wider than the stop buffer because price has had time to drift, so we
@@ -909,6 +927,7 @@ def _log_position_close(ticker, pos, exit_price, sell_qty, action='EOD_CLOSE'):
         entry_time=pos['entry_time'],   exit_time=exit_time,
         alert_price=pos['alert_price'],
         pnl=net_pnl, pnl_pct=net_pnl_pct, hold_time_sec=hold_sec,
+        exit_after_min=pos.get('exit_after_min', SHORT_TIME_EXIT_MIN),
     )
     strats = pos.get('strategies', [])
     if strats:
@@ -1481,7 +1500,8 @@ def check_eod_close():
 # ============ ORDER PLACEMENT ============
 def place_order(ticker, alert_price, alert_time, tags='', alert_reason='',
                 sec_filing='', news='', recent_ipo='', recent_rs='', zero_borrow='',
-                pct_change='', mcap='', float_shares='', min_vol='', rel_vol='', mon_vol=''):
+                pct_change='', mcap='', float_shares='', min_vol='', rel_vol='', mon_vol='',
+                exit_after_min=None):
     """Execute a DAY limit order. SHORT: sell at bid, cover at EOD.
     LONG: buy at ask, exit via brackets + EOD. IBKR thread only.
     A generator: it yields while the order works so other orders and exits keep
@@ -1764,9 +1784,9 @@ def place_order(ticker, alert_price, alert_time, tags='', alert_reason='',
                     )
                     # sl_order_id stays None until check_synthetic_stops() fires.
 
-                if SHORT_TIME_EXIT_MIN is not None:
+                if exit_after_min is not None:
                     logger.info(
-                        f"   ⏱️  Time exit armed: cover at +{SHORT_TIME_EXIT_MIN:g}min from entry "
+                        f"   ⏱️  Time exit armed: cover at +{exit_after_min:g}min from entry "
                         f"(market × {1 + SHORT_TIME_EXIT_LIMIT_BUFFER_PCT/100:.2f} BUY LIMIT)"
                     )
                     # time_exit_fired stays False until check_time_exits() fires.
@@ -1822,6 +1842,7 @@ def place_order(ticker, alert_price, alert_time, tags='', alert_reason='',
                     'strategies'  : matched,
                     'slippage_pct': slippage_pct,
                     'pct_change'  : pct_change,
+                    'exit_after_min': exit_after_min,   # this strategy's hold; None = EOD cover
                     'mcap'        : mcap,
                     'float_shares': float_shares,
                     'rel_vol'     : rel_vol,
@@ -1862,7 +1883,7 @@ def place_order(ticker, alert_price, alert_time, tags='', alert_reason='',
                 tags=tags, alert_reason=alert_reason, sec_filing=sec_filing,
                 news=news, recent_ipo=recent_ipo, recent_rs=recent_rs,
                 zero_borrow=zero_borrow,
-                snap_bid=snap_bid, snap_ask=snap_ask, snap_last=snap_last,
+                snap_bid=snap_bid, snap_ask=snap_ask, snap_last=snap_last, exit_after_min=exit_after_min,
             )
             if matched:
                 log_strategy_trade(
@@ -1907,7 +1928,7 @@ def log_trade(ticker, action, shares, price, timestamp):
         'total_value': round(shares * price, 2),
     })
 
-def _exit_config_tag():
+def _exit_config_tag(hold_min):
     """Build a compact string describing the SHORT exit configuration in
     effect right now.  Used as the `stop_percent` CSV column value so
     historical analysis can distinguish trades made under different rules.
@@ -1925,8 +1946,8 @@ def _exit_config_tag():
         if SHORT_STOP_WINDOW_MIN is not None:
             tag += f'@≤{SHORT_STOP_WINDOW_MIN:g}min'
         parts.append(tag)
-    if SHORT_TIME_EXIT_MIN is not None:
-        parts.append(f'TIME:{SHORT_TIME_EXIT_MIN:g}min')
+    if hold_min is not None:   # the position's own hold (strategies differ)
+        parts.append(f'TIME:{hold_min:g}min')
     return '/'.join(parts) if parts else 'EOD_ONLY'
 
 
@@ -1941,7 +1962,7 @@ def log_detailed_trade(ticker, action, shares,
                         min_vol='', rel_vol='', mon_vol='',
                         tags='', alert_reason='', sec_filing='',
                         news='', recent_ipo='', recent_rs='', zero_borrow='',
-                        snap_bid=None, snap_ask=None, snap_last=None):
+                        snap_bid=None, snap_ask=None, snap_last=None, exit_after_min=None):
     _append_csv(DETAILED_LOG_FILE, {
         'timestamp'         : get_et().strftime('%Y-%m-%d %H:%M:%S'),
         'ticker'            : ticker,
@@ -1965,7 +1986,7 @@ def log_detailed_trade(ticker, action, shares,
         # tag like "TIME:30min" or "SL:20%@≤20min/TIME:30min" so downstream
         # analysis can identify the regime.
         # LONG mode: OCA bracket with TP/SL pair.
-        'stop_percent'      : _exit_config_tag() if TRADE_DIRECTION == 'SHORT'
+        'stop_percent'      : _exit_config_tag(exit_after_min) if TRADE_DIRECTION == 'SHORT'
                               else f'TP:{TAKE_PROFIT_PCT:g}%/SL:{STOP_LOSS_PCT:g}%',
         'order_id'          : order_id      or '',
         'stop_order_id'     : stop_order_id or '',
@@ -2074,15 +2095,21 @@ def log_signal(ticker, rank, prev_close, trigger, outcome):
     })
 
 _scan_prev = None          # (ET day, symbols on the last good poll); None until the first poll
+_scan_strategy = None      # name of the strategy the last poll ran; a switch restarts the "new" tracking
 _scan_last = float('-inf')  # monotonic time of the last poll (macOS monotonic starts near 0)
 
 def poll_scanner():
     """Queue a short for each stock newly listed on the +MIN_PCT_CHANGE% gainers scan. IBKR thread only.
     Outcomes after QUEUED (fill / no fill / restricted) land in the trade logs and failed_trades.csv."""
-    global _scan_prev, _scan_last
+    global _scan_prev, _scan_last, _scan_strategy, MIN_PCT_CHANGE
+    strat = active_strategy(get_et().time())
     if (time.monotonic() - _scan_last < SCAN_POLL_SEC or not ib.isConnected()
-            or not is_rth() or is_past_eod_cutoff() or not ENTRY_START_ET <= get_et().time() < ENTRY_END_ET):
+            or not is_rth() or is_past_eod_cutoff() or strat is None):
         return
+    handover = _scan_strategy is not None and strat[0] != _scan_strategy
+    if strat[0] != _scan_strategy:   # window handover: what is listed now is new to this strategy
+        _scan_prev, _scan_strategy = None, strat[0]
+    MIN_PCT_CHANGE = strat[1]        # scanner filter + trigger_price for this window
     _scan_last = time.monotonic()
     day = get_et().strftime('%Y-%m-%d')
     try:
@@ -2093,7 +2120,8 @@ def poll_scanner():
         logger.warning(f"Scanner poll failed: {e!r}")
         return
     listed = {r.contractDetails.contract.symbol: r.rank for r in rows}
-    if _scan_prev is None and get_et().time() >= (datetime.combine(date.min, ENTRY_START_ET) + timedelta(minutes=10)).time():
+    if (_scan_prev is None and not handover
+            and get_et().time() >= (datetime.combine(date.min, strat[2]) + timedelta(minutes=10)).time()):
         # Restarted mid-session: these were listed before we came up (some for hours) –
         # shorting them now isn't the strategy. Only later additions count as new.
         _scan_prev = (day, set(listed))
@@ -2141,7 +2169,8 @@ def poll_scanner():
             log_separator()
             logger.info(f"🚨 SCAN: {sym} (rank {listed[sym]}) – prev close {fmt(pc)}, +{MIN_PCT_CHANGE:g}% = {fmt(trig)}")
             order_queue.put({'ticker': sym, 'price': trig, 'timestamp': get_et(),
-                             'pct_change': f'>=+{MIN_PCT_CHANGE:g}%', 'queued_at': time.monotonic()})
+                             'pct_change': f'>=+{MIN_PCT_CHANGE:g}%', 'queued_at': time.monotonic(),
+                             'exit_after_min': strat[4]})
         if outcome != 'QUEUED':
             logger.info(f"ℹ️  {sym}: scanner signal skipped – {outcome}")
         log_signal(sym, listed[sym], pc, trig, outcome)
@@ -2286,6 +2315,7 @@ def connect_ibkr_thread():
                             order_data.get('min_vol', ''),
                             order_data.get('rel_vol', ''),
                             order_data.get('mon_vol', ''),
+                            exit_after_min=order_data.get('exit_after_min', SHORT_TIME_EXIT_MIN),
                         ))
                     else:
                         # Drop orders queued during an outage longer than 60 s
@@ -2341,9 +2371,18 @@ if __name__ == "__main__":
 
     try:
         MIN_PCT_CHANGE, ENTRY_START_ET, ENTRY_END_ET, SHORT_TIME_EXIT_MIN = load_strategy(STRATEGY_FILE)
-        logger.info(f"📐 Strategy from strategy.json: {json.load(open(STRATEGY_FILE)).get('rule')}")
+        STRATEGIES = [(json.load(open(STRATEGY_FILE)).get('rule'), MIN_PCT_CHANGE, ENTRY_START_ET, ENTRY_END_ET,
+                       SHORT_TIME_EXIT_MIN)]
+        logger.info(f"📐 Strategy from strategy.json: {STRATEGIES[0][0]}")
     except Exception as e:   # missing/bad file: keep the defaults above, loudly
         logger.error(f"❌ strategy.json not used ({e!r}) – trading the built-in defaults")
+    if os.path.exists(CHALLENGER_FILE):
+        try:
+            add_challenger(CHALLENGER_FILE)
+            logger.info(f"🥊 Challenger from challenger.json: {STRATEGIES[-1][0]} "
+                        f"({STRATEGIES[-1][2]:%H:%M}–{STRATEGIES[-1][3]:%H:%M} ET)")
+        except Exception as e:
+            logger.error(f"❌ challenger.json not used ({e!r})")
 
     if not (os.environ.get("ALPACA_API_KEY") and os.environ.get("ALPACA_SECRET_KEY")):
         logger.error("❌ ALPACA_API_KEY / ALPACA_SECRET_KEY not set – add them to .env (needed for prev close)")

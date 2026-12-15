@@ -9,6 +9,8 @@ every US-listed gapper, Jan 2023 - Dec 2026 (research/bars_hist + bars_hist26, f
      gate:L            the Experiment 1 rule, traded only when its own trailing L-month total > 0
    Variants are compared on 2024 (meta-train: pick L there) and judged on 2025-01..2026-12 (meta-test).
 3. `--select` prints strategy.json for next month: the reselect:12 pick (chosen on 2024, the meta-train year).
+4. `--forward` scores all 80 rules on days from FWD_START on (after the rules were chosen): a forward test,
+   research/forward_report.txt. The daily task fetches each new day first.
 New months: fetch_history.py LAST_FETCHED_DAY END YYMM adds research/bars_hist{YYMM}/; every bars_hist*/ is used.
 Slippage is calibrated on live fills exactly as backtest.py does; fees $1/order, $100 per trade.
 
@@ -31,6 +33,7 @@ RULES = {f"trig{t:g} {w} hold{h or 'EOD'}": dict(trig=t, start=a, end=b, hold=h)
          for t in (1.35, 1.5, 1.75, 2.0) for w, (a, b) in WINDOWS.items() for h in (30, 60, 120, None)}
 LIVE = "trig1.5 04-0930 holdEOD"   # Experiment 1, live since Dec 11 2026
 LS = (1, 2, 3, 6, 12)
+FWD_START = "2026-12-11"   # first session after Experiment 2's rules were chosen
 EV = None
 
 
@@ -38,6 +41,26 @@ def _monthly(name):
     t = bt.run(EV, list(EV), **RULES[name])
     g = t.groupby(t["day"].str[:7])["pnl"]
     return name, g.sum(), g.size()
+
+
+def _forward(name):
+    t = bt.run(EV, [k for k in EV if k[0] >= FWD_START], **RULES[name])
+    return name, len(t), (t["pnl"].sum() if len(t) else 0.0), (t["pnl"].min() if len(t) else 0.0)
+
+
+def forward_report():
+    with multiprocessing.get_context("fork").Pool(8) as p:
+        d = pd.DataFrame(p.map(_forward, RULES), columns=["rule", "n", "total$", "worst$"]).set_index("rule")
+    d["$/trade"] = d["total$"] / d["n"].where(d["n"] > 0)
+    live = {json.loads((R.parent / f).read_text()).get("rule"): tag for f, tag in
+            (("strategy.json", "LIVE"), ("challenger.json", "CHALLENGER")) if (R.parent / f).exists()}
+    d[""] = [live.get(r, "") for r in d.index]
+    days = sorted({k[0] for k in EV if k[0] >= FWD_START})
+    txt = (f"Forward test since {FWD_START}: {len(days)} days ({days[0] if days else '-'}..{days[-1] if days else '-'}), "
+           f"all {len(RULES)} rules, same model as the backtest (no borrow check).\n"
+           + d.sort_values("total$", ascending=False).round(2).to_string())
+    (R / "forward_report.txt").write_text(txt + "\n")
+    print(txt)
 
 
 def monthly_table():
@@ -103,6 +126,8 @@ def main():
     del _ev
     files = [(p, "hist") for p in sorted(R.glob("bars_hist*/20*.csv"))]
     EV = bt.load_events(cache=R / "events_mkt.pkl", files=files)
+    if "--forward" in sys.argv:
+        return forward_report()
     tot, cnt = monthly_table()
     tot.round(2).to_csv(R / "regime_monthly.csv")
     wf = walk_forward(tot, cnt)
