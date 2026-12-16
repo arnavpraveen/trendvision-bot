@@ -16,7 +16,8 @@ Rules for changes: at most one strategy change per day; every change has a test 
 - **Attribution:** the two strategies never share a ticker on a day (once-per-day rule). Split live P&L in `detailed_trades.csv` by `entry_time` (before 09:30 ET = Experiment 2, from 09:30 = challenger); `stop_percent` also reads `TIME:120min` for challenger rows vs `EOD_ONLY`.
 - **Forward test:** `research/regime.py --forward` scores all 80 rules on every day since Dec 11 (market-wide data fetched daily) → `research/forward_report.txt`. Out-of-sample for every rule; no borrow check.
 - **Judge it on:** challenger live $/trade net of fees ≥ $0 after ~100 trades → keep; below −$1/trade after 100+ trades → drop it (delete challenger.json). It is not chosen monthly; the daily task drops it if next month's main rule's window would overlap it. A new challenger only after it leads the forward test for ≥ 4 weeks and beats the current challenger there.
-- **Result:** _pending_
+- **Result:** (live since the 2026-12-14 20:03 PT restart; P&L net of fees, entries from 09:30 ET)
+  - Dec 15: 9 trades, −$5.48 (−$0.61/trade), 2/9 wins (COOT +$82.99, SRTM +$42.20), worst HAIN −$51.18 (entered 15:05, covered at the 15:45 EOD with the 3 other late entries). Backtest model on the same day: ~18 trades; live misses many to restrictions (201) and limits not filling. Forward test (Dec 11–15, model): challenger rule 77th of 80, −$3.83/trade (n=53). Running: n=9, −$0.61/trade, 22% win, worst −$51.18. Decision: **inconclusive** (n=9 ≪ 100), keep.
 
 ## 2026-12-11 — Experiment 2: monthly re-selected rule (replaces Experiment 1 before its first trade)
 - **Why:** Experiment 1 (+50%, 04:00–09:30, hold to EOD) was +$9/trade on 2026 but −$2.30/trade on 2023–25. The user asked for period-specific rules that adapt as we go.
@@ -38,6 +39,7 @@ Rules for changes: at most one strategy change per day; every change has a test 
 - **Result:** (live since the 2026-12-10 23:14 PT restart; P&L net of fees)
   - Dec 11: 1 trade (GNLN, short $1.19 at 08:32 ET → EOD cover $1.10), +$7.27. Running: n=1, +$7.27/trade, 1/1 wins, worst +$7.27. Other signals didn't fill: PASW, BRNX restricted (201); TRNR (two tries), NXAT no locate fill below limit. Decision: **inconclusive** (n=1 ≪ 60), keep.
   - Dec 14: 0 trades. One signal (FFAI +100% at 04:00 ET, $0.18), two DAY-limit tries at $0.1724 that didn't fill (price below limit). Running: n=1, +$7.27/trade, 1/1 wins, worst +$7.27. Health OK (scanner live all day, no errors, only ABPO/QH open). Decision: **inconclusive**, keep.
+  - Dec 15: 1 trade (SPWH, short $2.77 at 04:00 ET → EOD cover $2.69), +$0.89. BZAI (5 DAY-limit tries) and CDT didn't fill below the limit; AUUD, EJH, CGTL, ZBAO, PPCB, YAAS restricted (201). Running: n=2, +$4.08/trade, 2/2 wins, worst +$0.89. Forward test (Dec 11–15, model): live rule 28th of 80, +$15.82/trade (n=8). Health OK (Gateway dropped at 17:15 PT, bot reconnected 12 s later; all shorts covered, BUY=SELL per ticker; only ABPO/QH open). Decision: **inconclusive**, keep.
 
 ## 2026-12-11 — Experiment 1: premarket +50% gappers, held to the EOD cover (superseded by Experiment 2 before trading)
 - **Hypothesis:** the live loss is mostly fees (~$1.90 of the −$2.81/trade) on 30-min holds that don't move enough, plus regular-hours entries (−$3.28/trade, 90% of the loss). Large premarket gappers fade over the day.
