@@ -1,5 +1,5 @@
 """Do period-specific (re-selected) rules beat one fixed rule? Walk-forward test on one consistent universe:
-every US-listed gapper, Jan 2023 - Dec 2026 (research/bars_hist + bars_hist26, from fetch_history.py).
+every US-listed gapper, Jan 2023 - Dec 2026 (research/bars_histx*, from fetch_history.py, screened on extended-hours highs).
 
 1. P&L of every rule in RULES for every month (research/regime_monthly.csv).
 2. Walk-forward strategies that decide month m using months < m only:
@@ -11,7 +11,8 @@ every US-listed gapper, Jan 2023 - Dec 2026 (research/bars_hist + bars_hist26, f
 3. `--select` prints strategy.json for next month: the reselect:12 pick (chosen on 2024, the meta-train year).
 4. `--forward` scores all 80 rules on days from FWD_START on (after the rules were chosen): a forward test,
    research/forward_report.txt. The daily task fetches each new day first.
-New months: fetch_history.py LAST_FETCHED_DAY END YYMM adds research/bars_hist{YYMM}/; every bars_hist*/ is used.
+New days: fetch_history.py LAST_FETCHED_DAY END xYYMMDD adds research/bars_histxYYMMDD/; every bars_histx*/ is used
+(the old bars_hist*/ without the x were screened on regular-hours highs and miss premarket faders: don't use).
 Slippage is calibrated on live fills exactly as backtest.py does; fees $1/order, $100 per trade.
 
 Run on the host from ~/srv/tradingbot:  venv_bot/bin/python research/regime.py [--select]
@@ -31,7 +32,7 @@ WINDOWS = {"04-05": (240, 300), "04-07": (240, 420), "04-0930": (240, 570), "093
 PICK = "reselect:12"   # the variant the bot trades (best on 2024; EXPERIMENTS.md Experiment 2)
 RULES = {f"trig{t:g} {w} hold{h or 'EOD'}": dict(trig=t, start=a, end=b, hold=h)
          for t in (1.35, 1.5, 1.75, 2.0) for w, (a, b) in WINDOWS.items() for h in (30, 60, 120, None)}
-LIVE = "trig1.5 04-0930 holdEOD"   # Experiment 1, live since Dec 11 2026
+LIVE = "trig1.5 04-0930 holdEOD"   # Experiment 1's rule: the fixed baseline (the live rule is in strategy.json)
 LS = (1, 2, 3, 6, 12)
 FWD_START = "2026-12-11"   # first session after Experiment 2's rules were chosen
 EV = None
@@ -77,7 +78,7 @@ def walk_forward(tot, cnt):
     out = {}
     first = 12   # every strategy starts trading after 12 months of history (2024-01), so all are comparable
     in_sample = tot[months[:24]].sum(axis=1)   # 2023-24
-    fixed = {"fixed:live rule": LIVE, "fixed:best on 2023-24 (in-sample in 2024)": in_sample.idxmax()}
+    fixed = {"fixed:Exp 1 rule": LIVE, "fixed:best on 2023-24 (in-sample in 2024)": in_sample.idxmax()}
     for name, rule in fixed.items():
         out[name] = [(m, rule, tot.at[rule, m], cnt.at[rule, m]) for m in months[first:]]
     for L in LS:
@@ -124,8 +125,8 @@ def main():
     _ev = bt.load_events()                      # the standard set, only to calibrate slippage on live fills
     calib_txt, _ = bt.calibrate(_ev)
     del _ev
-    files = [(p, "hist") for p in sorted(R.glob("bars_hist*/20*.csv"))]
-    EV = bt.load_events(cache=R / "events_mkt.pkl", files=files)
+    files = [(p, "hist") for p in sorted(R.glob("bars_histx*/20*.csv"))]
+    EV = bt.load_events(cache=R / "events_mktx.pkl", files=files)
     if "--forward" in sys.argv:
         return forward_report()
     tot, cnt = monthly_table()

@@ -1,7 +1,7 @@
 """Backtest of the +25% scanner short on SIP 1-min bars, calibrated against live fills, plus a small
 pre-registered set of rule changes tuned on the older 70% of days and scored on the newer 30%.
 
-Data: bars_alpaca/ (TrendVision-alerted tickers, Feb-Oct 2026), research/bars_hist/ (every US-listed +30% gapper
+Data: bars_alpaca/ (TrendVision-alerted tickers, Feb-Oct 2026), research/bars_histx/ (every US-listed +30% gapper, extended-hours screen
 2023-01..2026-01, from research/fetch_history.py; a holdout never used for selection) and research/bars_live/ (IBKR-scan tickers,
 Oct 30 on; from research/fetch_data.py). Previous close is split-correct: adjusted close of the prior day
 rescaled by today's raw/adjusted ratio (research/daily_*.csv).
@@ -51,7 +51,7 @@ def load_events(cache=R / "events.pkl", files=None):
     """{(day, sym): dict(m, o, h, l, c, pc, src)} for ticker-days whose high reached +25% before 15:45."""
     files = files or [(p, "tv") for p in sorted((ROOT / "bars_alpaca").glob("2026-*.csv"))] + \
             [(p, "live") for p in sorted((R / "bars_live").glob("2026-*.csv"))] + \
-            [(p, "hist") for p in sorted((R / "bars_hist").glob("20*.csv"))]   # research/fetch_history.py
+            [(p, "hist") for p in sorted((R / "bars_histx").glob("20*.csv")) if p.stem < "2026-01-31"]   # fetch_history.py; later days overlap tv/live
     # ponytail: pickle is safe here, it's our own cache written below; delete events.pkl to rebuild
     ev = pickle.loads(cache.read_bytes()) if cache.exists() else {}
     done = {k[0] for k in ev} | set(ev.get("_days", []))
@@ -63,7 +63,7 @@ def load_events(cache=R / "events.pkl", files=None):
     days = set(ev.pop("_days", []))
     for p, src in todo:
         day = p.stem
-        b = pd.read_csv(p, usecols=["symbol", "t", "o", "h", "l", "c"], keep_default_na=False)
+        b = pd.read_csv(p, usecols=lambda k: k in {"symbol", "t", "o", "h", "l", "c", "v"}, keep_default_na=False)
         if src == "hist":  # the IBKR gainers scan never lists warrants/units/rights (5th letter W/U/R) or dotted classes
             b = b[~(b["symbol"].str.fullmatch(r"[A-Z]{4}[WUR]") | b["symbol"].str.contains(".", regex=False))]
         t = pd.to_datetime(b["t"], utc=True).dt.tz_convert(ET)
@@ -76,7 +76,7 @@ def load_events(cache=R / "events.pkl", files=None):
             win = (x["m"] >= FIRST) & (x["m"] < LAST_ENTRY)
             if not (x["h"][win] >= 1.25 * pc).any():
                 continue
-            ev[(day, sym)] = {k: x[k].to_numpy() for k in "mohlc"} | {"pc": pc, "src": src}
+            ev[(day, sym)] = {k: x[k].to_numpy() for k in "mohlcv" if k in x} | {"pc": pc, "src": src}
         days.add(day)
     ev["_days"] = sorted(days)
     cache.write_bytes(pickle.dumps(ev))
@@ -87,7 +87,7 @@ def load_events(cache=R / "events.pkl", files=None):
 # ---------------------------------------------------------------- simulator
 BASE = dict(trig=1.25, start=FIRST, end=LAST_ENTRY, min_px=0.0, max_px=1e9, max_gain=1e9,
             pullback=None, lower_high=False, hold=30, tp=None, sl=None,
-            side="short", trail=None, pmh=False)   # side="long": buy the run instead (research/momentum.py)
+            side="short", trail=None, pmh=False, hod=None, vwap=False, min_dvol=None)   # side="long": buy the run instead (research/momentum.py)
 
 
 def simulate(day, sym, e, **rule):
@@ -123,11 +123,44 @@ def simulate(day, sym, e, **rule):
                 break
         if i is None:
             return None
+    elif r["hod"]:  # flag breakout: no new high for `hod` minutes after the trigger, then a new high of day
+        # ponytail: fills at the breakout bar's close; a real buy-stop fills near the old high (worse when the bar
+        # closes back below it), so this flatters longs. Use max(c[k], hi) if a flag rule ever looks good.
+        hi, last_new, i = h[s], m[s], None
+        for k in range(s + 1, len(m)):
+            if m[k] >= min(r["end"], eod):
+                break
+            if h[k] > hi:
+                if m[k] - last_new >= r["hod"]:
+                    i = k
+                    break
+                hi, last_new = h[k], m[k]
+        if i is None:
+            return None
+    elif r["vwap"]:  # after the trigger: a close below VWAP (from 04:00), enter on the first close back above
+        v = e.get("v")
+        if v is None:
+            return None
+        cv = np.cumsum(v)
+        vwap = np.cumsum((h + l + c) / 3 * v) / np.where(cv > 0, cv, 1)
+        below, i = False, None
+        for k in range(s, len(m)):
+            if m[k] >= min(r["end"], eod):
+                break
+            if c[k] < vwap[k]:
+                below = True
+            elif below and c[k] > vwap[k]:
+                i = k
+                break
+        if i is None:
+            return None
     else:
         fill = np.nonzero(ok & (c >= lim) & (np.arange(len(m)) >= s))[0]
         if not len(fill):
             return None
         i = fill[0]
+    if r["min_dvol"] and (e.get("v") is None or (c[:i + 1] * e["v"][:i + 1]).sum() < r["min_dvol"]):
+        return None   # liquidity: $ traded up to the entry bar
     L = r["side"] == "long"
     adv = (lambda p, x: p * (1 + x)) if not L else (lambda p, x: p * (1 - x))  # slippage always against us
     entry = adv(c[i], ENTRY_SLIP)
