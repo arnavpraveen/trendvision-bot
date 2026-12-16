@@ -86,7 +86,8 @@ def load_events(cache=R / "events.pkl", files=None):
 
 # ---------------------------------------------------------------- simulator
 BASE = dict(trig=1.25, start=FIRST, end=LAST_ENTRY, min_px=0.0, max_px=1e9, max_gain=1e9,
-            pullback=None, lower_high=False, hold=30, tp=None, sl=None)
+            pullback=None, lower_high=False, hold=30, tp=None, sl=None,
+            side="short", trail=None, pmh=False)   # side="long": buy the run instead (research/momentum.py)
 
 
 def simulate(day, sym, e, **rule):
@@ -94,6 +95,9 @@ def simulate(day, sym, e, **rule):
     m, o, h, l, c, pc = e["m"], e["o"], e["h"], e["l"], e["c"], e["pc"]
     eod = HALF_DAYS.get(day, EOD)
     T = r["trig"] * pc
+    if r["pmh"]:  # trigger = break of the premarket high (use with start >= 570)
+        pre = h[m < 570]
+        T = max(T, pre.max()) if len(pre) else T
     lim = LIMIT_FRAC * T
     ok = (m >= r["start"]) & (m < min(r["end"], eod))
     sig = np.nonzero(ok & (h >= T))[0]
@@ -124,29 +128,47 @@ def simulate(day, sym, e, **rule):
         if not len(fill):
             return None
         i = fill[0]
-    entry = c[i] * (1 + ENTRY_SLIP)
+    L = r["side"] == "long"
+    adv = (lambda p, x: p * (1 + x)) if not L else (lambda p, x: p * (1 - x))  # slippage always against us
+    entry = adv(c[i], ENTRY_SLIP)
     gain = entry / pc - 1
     if not (r["min_px"] <= entry <= r["max_px"]) or gain > r["max_gain"]:
         return None
     shares = max(1, int(SIZE / entry))  # $100 notional (the bot sizes on the trigger; same within ~3% for most fills)
     t_exit = min(m[i] + r["hold"], eod) if r["hold"] else eod
-    why, px, j = "time" if t_exit < eod else "eod", None, None
-    for k in range(i + 1, len(m)):
+    why, px, j, ext = "time" if t_exit < eod else "eod", None, None, entry
+    for k in range(i + 1, len(m)):   # stop/trail before target when both hit in one bar (conservative)
         if m[k] >= t_exit:
-            px, j = o[k] * (1 + EXIT_SLIP), k
+            px, j = (o[k] * (1 + EXIT_SLIP) if not L else o[k] * (1 - EXIT_SLIP)), k
             break
-        if r["sl"] and h[k] >= entry * (1 + r["sl"]):  # stop first if both hit in one bar (conservative)
-            px, j, why = max(o[k], entry * (1 + r["sl"])) * (1 + STOP_SLIP), k, "stop"
-            break
-        if r["tp"] and l[k] < entry * (1 - r["tp"]):
-            px, j, why = min(o[k], entry * (1 - r["tp"])), k, "target"
-            break
+        if not L:
+            if r["sl"] and h[k] >= entry * (1 + r["sl"]):
+                px, j, why = max(o[k], entry * (1 + r["sl"])) * (1 + STOP_SLIP), k, "stop"
+                break
+            if r["trail"] and h[k] >= ext * (1 + r["trail"]):
+                px, j, why = max(o[k], ext * (1 + r["trail"])) * (1 + STOP_SLIP), k, "trail"
+                break
+            if r["tp"] and l[k] < entry * (1 - r["tp"]):
+                px, j, why = min(o[k], entry * (1 - r["tp"])), k, "target"
+                break
+            ext = min(ext, l[k])
+        else:
+            if r["sl"] and l[k] <= entry * (1 - r["sl"]):
+                px, j, why = min(o[k], entry * (1 - r["sl"])) * (1 - STOP_SLIP), k, "stop"
+                break
+            if r["trail"] and l[k] <= ext * (1 - r["trail"]):
+                px, j, why = min(o[k], ext * (1 - r["trail"])) * (1 - STOP_SLIP), k, "trail"
+                break
+            if r["tp"] and h[k] > entry * (1 + r["tp"]):
+                px, j, why = max(o[k], entry * (1 + r["tp"])), k, "target"
+                break
+            ext = max(ext, h[k])
     if px is None:  # no bar at/after the exit time: last trade before it
         j = np.searchsorted(m, t_exit) - 1
-        px = c[j] * (1 + EXIT_SLIP)
-    pnl = shares * (entry - px) - 2 * FEE
+        px = c[j] * (1 + EXIT_SLIP) if not L else c[j] * (1 - EXIT_SLIP)
+    pnl = shares * ((entry - px) if not L else (px - entry)) - 2 * FEE
     return dict(day=day, sym=sym, src=e["src"], entry_min=int(m[i]), exit_min=int(m[j]), pc=pc, entry=entry,
-                exit=px, shares=shares, gain=100 * gain, ret=100 * (entry / px - 1), why=why, pnl=pnl)
+                exit=px, shares=shares, gain=100 * gain, ret=100 * ((entry / px - 1) if not L else (px / entry - 1)), why=why, pnl=pnl)
 
 
 def run(ev, keys, **rule):
