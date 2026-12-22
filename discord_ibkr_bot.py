@@ -2098,6 +2098,21 @@ _scan_prev = None          # (ET day, symbols on the last good poll); None until
 _scan_strategy = None      # name of the strategy the last poll ran; a switch restarts the "new" tracking
 _scan_last = float('-inf')  # monotonic time of the last poll (macOS monotonic starts near 0)
 
+def scan_once(filters, timeout=10):
+    """One snapshot of the gainers scan. The timeout stops a lost reply from blocking forever (scan_logger hang,
+    2026-11-04). The subscription is always cancelled: reqScannerDataAsync only cancels after the reply, so timed-out
+    polls stayed open until IBKR refused new ones (error 322 "Only 10 simultaneous", Dec 17 2026)."""
+    sub = ib.reqScannerSubscription(SCAN_SUB, [], filters)
+    try:
+        util.run(sub.updateEvent, timeout=timeout)   # awaits the next emit: once per complete snapshot (scannerDataEnd)
+        return list(sub)
+    finally:
+        try:
+            ib.cancelScannerSubscription(sub)
+        except Exception as e:   # disconnected: IBKR drops the subscription itself
+            logger.warning(f"Scanner cancel failed: {e!r}")
+
+
 def poll_scanner():
     """Queue a short for each stock newly listed on the +MIN_PCT_CHANGE% gainers scan. IBKR thread only.
     Outcomes after QUEUED (fill / no fill / restricted) land in the trade logs and failed_trades.csv."""
@@ -2113,10 +2128,9 @@ def poll_scanner():
     _scan_last = time.monotonic()
     day = get_et().strftime('%Y-%m-%d')
     try:
-        # Timeout: a lost scanner reply otherwise blocks forever (scan_logger hang, 2026-11-04).
-        rows = util.run(ib.reqScannerDataAsync(
-            SCAN_SUB, [], [TagValue('changePercAbove', str(MIN_PCT_CHANGE))]), timeout=20)
+        rows = scan_once([TagValue('changePercAbove', str(MIN_PCT_CHANGE))])
     except Exception as e:
+        _scan_last = time.monotonic()   # a failed poll waited up to 10 s: give orders/exits the next 10 s
         logger.warning(f"Scanner poll failed: {e!r}")
         return
     listed = {r.contractDetails.contract.symbol: r.rank for r in rows}

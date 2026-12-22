@@ -298,16 +298,16 @@ for bad in (dict(trig_pct=5), dict(entry_start='10:00', entry_end='09:30'), dict
     except ValueError:
         pass
 # entries only inside [ENTRY_START_ET, ENTRY_END_ET)
-_saved = {n: getattr(bot, n) for n in ('ib', '_ibkr_time_cache', 'STRATEGIES', 'MIN_PCT_CHANGE')}
+_saved = {n: getattr(bot, n) for n in ('ib', '_ibkr_time_cache', 'STRATEGIES', 'MIN_PCT_CHANGE', 'scan_once')}
 bot.ib = FakeIB(); bot.STRATEGIES = [('x', 50.0, dtime_(9, 30), dtime_(15, 45), None)]
 bot._scan_last = float('-inf'); _at_et(8, 0); bot.poll_scanner()
 assert bot._scan_last == float('-inf')          # before the window: no poll
 # a window opening after 04:10 shorts what is already listed at the open (the backtest does); no restart seeding
 class _Seen(Exception): pass
 def _seen(day): raise _Seen
-_su = (bot.util.run, bot.traded_today)
-bot.ib.reqScannerDataAsync = lambda *a, **k: [SN(rank=0, contractDetails=SN(contract=SN(symbol='ZZ')))]
-bot.util.run, bot.traded_today = (lambda x, timeout=None: x), _seen
+_su = bot.traded_today
+bot.scan_once = lambda *a, **k: [SN(rank=0, contractDetails=SN(contract=SN(symbol='ZZ')))]
+bot.traded_today = _seen
 bot._scan_prev, bot._scan_last = None, float('-inf'); _at_et(9, 31)
 try:
     bot.poll_scanner(); raise AssertionError("seeded at the window open")
@@ -315,13 +315,13 @@ except _Seen:
     pass
 bot._scan_prev, bot._scan_last = None, float('-inf'); _at_et(10, 30); bot.poll_scanner()   # restart mid-window: seed
 assert bot._scan_prev[1] == {'ZZ'}
-bot.util.run, bot.traded_today = _su; bot._scan_prev = None
+bot.traded_today = _su; bot._scan_prev = None
 for n, v in _saved.items(): setattr(bot, n, v)
 print("strategy file ok")
 
 # Two strategies in disjoint windows (main premarket + a regular-hours challenger, challenger.json).
 import queue as _q
-_saved = {n: getattr(bot, n) for n in ('ib', '_ibkr_time_cache', 'STRATEGIES', 'MIN_PCT_CHANGE', 'order_queue',
+_saved = {n: getattr(bot, n) for n in ('ib', '_ibkr_time_cache', 'STRATEGIES', 'MIN_PCT_CHANGE', 'order_queue', 'scan_once',
                                        'traded_today', 'restricted_today', 'prev_closes', 'log_signal')}
 _P = ('main', 100.0, dtime_(4, 0), dtime_(9, 30), None)
 bot.STRATEGIES = [_P]
@@ -337,8 +337,7 @@ assert bot.active_strategy(dtime_(8, 0))[0] == 'main' and bot.active_strategy(dt
 assert bot.active_strategy(dtime_(15, 50)) is None and bot.active_strategy(dtime_(3, 0)) is None
 # at 09:30 the challenger takes over: its trigger, its hold, and stocks already listed premarket count as new
 bot.ib = FakeIB(); bot.order_queue = _q.Queue()
-bot.ib.reqScannerDataAsync = lambda *a, **k: [SN(rank=0, contractDetails=SN(contract=SN(symbol='ZZ')))]
-_su = bot.util.run; bot.util.run = lambda x, timeout=None: x
+bot.scan_once = lambda *a, **k: [SN(rank=0, contractDetails=SN(contract=SN(symbol='ZZ')))]
 bot.traded_today = bot.restricted_today = lambda day: set()
 bot.prev_closes = lambda syms, day: {'ZZ': 1.0}
 bot.log_signal = lambda *a, **k: None
@@ -347,7 +346,28 @@ bot._scan_prev, bot._scan_strategy = (bot.get_et().strftime('%Y-%m-%d'), {'ZZ'})
 bot.poll_scanner()
 o = bot.order_queue.get_nowait()
 assert (o['ticker'], o['price'], o['exit_after_min'], o['pct_change']) == ('ZZ', 1.5, 120.0, '>=+50%'), o
-bot.pending_tickers.discard('ZZ'); bot.util.run = _su; bot._scan_prev = None
+bot.pending_tickers.discard('ZZ'); bot._scan_prev = None
 for n, v in _saved.items(): setattr(bot, n, v)
 assert bot._exit_config_tag(120.0) == 'TIME:120min' and bot._exit_config_tag(None) == 'EOD_ONLY'   # stop_percent column
 print("two strategies ok")
+
+# Every scanner poll cancels its IBKR subscription, also when it times out. reqScannerDataAsync only cancels after
+# the reply, so timed-out polls stayed open until IBKR refused new ones (error 322, Dec 17 2026).
+_saved = {n: getattr(bot, n) for n in ('ib',)}
+class _ScanIB:
+    cancelled = []
+    def reqScannerSubscription(self, *a):
+        self.sub = bot.ScanDataList(); return self.sub
+    def cancelScannerSubscription(self, s): self.cancelled.append(s)
+bot.ib = _ScanIB()
+try:
+    bot.scan_once([], timeout=0.05); raise AssertionError("no reply but no timeout")
+except bot.asyncio.TimeoutError:
+    pass
+assert bot.ib.cancelled == [bot.ib.sub], "timed-out poll left its subscription open"
+def _reply():
+    bot.ib.sub.append('row'); bot.ib.sub.updateEvent.emit(bot.ib.sub)
+bot.util.getLoop().call_later(0.01, _reply)
+assert bot.scan_once([], timeout=2) == ['row'] and len(bot.ib.cancelled) == 2 and bot.ib.cancelled[1] is bot.ib.sub
+for n, v in _saved.items(): setattr(bot, n, v)
+print("scanner cancel ok")
